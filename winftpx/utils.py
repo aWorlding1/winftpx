@@ -9,7 +9,7 @@ import math
 import re
 import socket
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 from .models import TransferCancelled, TransferOutcomeUncertain
 
@@ -129,12 +129,24 @@ def is_transient_transfer_error(exc: BaseException) -> bool:
 _ILLEGAL_FILENAME_CHARS = set(':?*"<>|/\\')
 
 
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def sanitise_filename(name: str) -> str:
     """Make one filename component safe to write on Windows (v5 M3).
 
     Illegal characters (``: ? * " < > |`` plus ``/`` ``\\`` and control
     characters) and trailing dots / spaces each become ``_``. Never
     returns "" (an empty or all-illegal name becomes "_").
+
+    v6 P3: Windows reserved device names (CON / PRN / AUX / NUL /
+    COM1–9 / LPT1–9, with or without an extension) cannot be created
+    as files at all — the stem gets a "_" prefix (``CON`` → ``_CON``,
+    ``nul.txt`` → ``_nul.txt``).
     """
     out = []
     for ch in str(name or ""):
@@ -148,14 +160,24 @@ def sanitise_filename(name: str) -> str:
     while cut > 0 and name[cut - 1] in ". ":
         cut -= 1
     name = name[:cut] + "_" * (len(name) - cut)
-    return name or "_"
+    if not name:
+        return "_"
+    stem = name.split(".", 1)[0]
+    if stem.upper() in _WINDOWS_RESERVED_NAMES:
+        name = "_" + name
+    return name
 
 
 def sanitise_rel_path(rel: str) -> str:
-    """Sanitise every '/'-separated component of a relative path."""
+    """Sanitise every '/'-separated component of a relative path.
+
+    v6 P3: ".." segments are dropped too (defence in depth — the
+    callers already reject ".." via normalise_remote_rel_path, but a
+    "sanitise" helper must not let one through on its own).
+    """
     return "/".join(sanitise_filename(part)
                     for part in str(rel or "").replace("\\", "/").split("/")
-                    if part not in ("", "."))
+                    if part not in ("", ".", ".."))
 
 
 def parse_remote_time(value: str) -> Optional[float]:
@@ -164,17 +186,45 @@ def parse_remote_time(value: str) -> Optional[float]:
     MLSD "modify" is "YYYYMMDDHHMMSS" (UTC per RFC 3659); the LIST
     parser already normalised its output to local "YYYY-MM-DD HH:MM".
     """
+    candidates = parse_remote_time_candidates(value)
+    return candidates[0] if candidates else None
+
+
+def parse_remote_time_candidates(value: str) -> List[float]:
+    """All plausible readings of a remote timestamp, epoch seconds.
+
+    v6 P2-1: RFC 3659 says MLSD "modify" is UTC, but plenty of phone /
+    embedded FTP servers actually send LOCAL time. A 14-digit stamp is
+    therefore tried both ways — [UTC, local] — and the caller accepts
+    the file as "same" when EITHER reading is within tolerance of the
+    local mtime. A LIST-format stamp ("YYYY-MM-DD HH:MM") is already
+    local time, so it yields exactly one candidate.
+    """
     s = str(value or "").strip()
     try:
         if re.fullmatch(r"\d{14}", s):
             dt = datetime.datetime.strptime(s, "%Y%m%d%H%M%S")
-            return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+            utc = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+            local = dt.timestamp()
+            if abs(utc - local) < 1:
+                return [utc]
+            return [utc, local]
         if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?", s):
             dt = datetime.datetime.strptime(s[:16], "%Y-%m-%d %H:%M")
-            return dt.timestamp()  # local time, like the LIST parser
+            return [dt.timestamp()]  # local time, like the LIST parser
     except Exception:
-        return None
-    return None
+        return []
+    return []
+
+
+def remote_time_matches(value: str, local_mtime: float,
+                        tolerance: float) -> bool:
+    """True when any reading of a remote timestamp is within
+    ``tolerance`` seconds of ``local_mtime`` (v6 P2-1)."""
+    if not local_mtime:
+        return False
+    return any(abs(c - local_mtime) <= tolerance
+               for c in parse_remote_time_candidates(value))
 
 
 # ---------------------------------------------------------------- v5: error classification
@@ -199,9 +249,13 @@ def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
         return ("未知", "任务已取消。")
     if is_uncertain:
         return ("未知", "服务器没有确认结果，请刷新远程列表核对后再决定是否重试。")
-    if ("530" in low or "531" in low or "login incorrect" in low
+    if ("login incorrect" in low
             or "logon failure" in low or "authentication failed" in low
-            or "530 " in text or "账号密码" in text or "用户名或密码" in text):
+            or "账号密码" in text or "用户名或密码" in text
+            # v6 P3: "530" as a bare substring also matched filenames
+            # like file530.txt — only match it as an FTP reply code
+            # (start of line / after whitespace / after a colon).
+            or re.search(r"(?:^|[\s:\(\[])5(?:30|31)(?![0-9])", text)):
         return ("认证失败", "请检查设备里填的 FTP 账号密码是否正确。")
     if ("552" in low or "no space" in low or "disk full" in low
             or "空间不足" in text or "存储空间不足" in text
@@ -310,6 +364,32 @@ def display_error(short: str, full: str, limit: int = 80) -> str:
 def normalise_path_key(path: str) -> str:
     """Windows duplicate detection must be case-insensitive."""
     return str(path).strip().lower().replace("/", "\\")
+
+
+def rename_with_rule(name: str, *, prefix: str = "", suffix: str = "",
+                     find: str = "", replace: str = "",
+                     index: Optional[int] = None, digits: int = 2) -> str:
+    """v6 M4: apply one batch-rename rule to a single filename.
+
+    Pure function — the UI loops over the selected remote files with
+    it and calls the existing rename_remote() per file. Rules compose:
+    find/replace on the stem first, then prefix + stem + zero-padded
+    index (when ``index`` is given) + suffix, extension untouched.
+    ``digits`` is clamped to 1–6. Returns the new name (never "").
+    """
+    raw = str(name or "")
+    if "." in raw and not raw.startswith("."):
+        stem, dot, ext = raw.rpartition(".")
+        ext = dot + ext
+    else:
+        stem, ext = raw, ""
+    if find:
+        stem = stem.replace(find, replace)
+    if index is not None:
+        width = max(1, min(6, int(digits)))
+        stem = f"{stem}{int(index):0{width}d}"
+    new = f"{prefix}{stem}{suffix}{ext}"
+    return new or raw or "_"
 
 
 def normalise_remote_rel_path(path: str, remote_root: str = "") -> str:

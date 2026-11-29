@@ -49,9 +49,19 @@ probe), remote-list failure shown as "加载失败，点我重试" (not "此
 (offline devices greyed out), global speed limit, verified-task
 "已校验" display, failure classification hints, retry/backoff
 settings, remote image thumbnails (on-demand, cached), remembered
-sort/column widths, follow-system-theme. Where a v5 core method has
-not landed yet the UI calls it through getattr and tells the user
-"核心暂不支持" instead of crashing.
+sort/column widths, follow-system-theme.
+
+v6 additions: queue restore rebuilds rows from the engine's own
+restored tasks (local_file_id is the row id, task_ids mounted — no
+orphan rows, restore → resume → done works end to end); close saves
+before shutdown so in-flight tasks survive; remote batch rename /
+move-to-folder / recursive search / per-task conflict override /
+trash-before-delete with restore; auto-resume of disconnected tasks
+when a device comes back online; tray notification on batch
+completion; device groups / pins / notes; queue status filter;
+per-task live speed; pre-transfer size estimate; free-space display
+("未知" when the server cannot say); scan remembers recent prefixes.
+All v6 core methods are called directly.
 """
 from __future__ import annotations
 
@@ -80,6 +90,7 @@ from PySide6.QtWidgets import (
     QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidget,
     QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QLineEdit,
+    QStyle, QSystemTrayIcon,
 )
 
 from ..config import ConfigManager, LOCAL_ROOT, REMOTE_ROOT
@@ -90,19 +101,14 @@ from ..models import Device, LocalFileItem, RemoteFile, TransferTask
 from ..theme import palette, qt_stylesheet
 from ..transfer import TransferEngine
 from ..utils import (
-    compact_error, display_error, format_eta, format_size, format_speed,
-    get_file_type, format_remote_time, format_percent, normalise_path_key,
+    classify_error, compact_error, display_error, format_eta, format_size,
+    format_speed, get_file_type, format_remote_time, format_percent,
+    normalise_path_key,
 )
-# v5 S6: classify_error lands with the core v5 work; the import must
-# not break the UI before that. Everything else keeps working and
-# error tooltips simply show the raw error text.
-try:
-    from ..utils import classify_error as _classify_error
-except ImportError:  # pragma: no cover - pre-v5-core fallback
-    _classify_error = None
 from .dialogs import (
-    ClickableLabel, DeviceDialog, HistoryDialog, LanScanDialog, PrefixDialog,
-    RuntimeSettingsDialog, show_error_details,
+    BatchRenameDialog, ClickableLabel, DeviceDialog, HistoryDialog,
+    LanScanDialog, MoveRemoteDialog, PrefixDialog, RemoteSearchDialog,
+    RuntimeSettingsDialog, TrashDialog, show_error_details,
 )
 
 DEVICE_NAME_HINTS = ["android", "swiftp", "swftp", "primitive ftpd",
@@ -126,17 +132,13 @@ THUMB_CACHE_MAX_FILES = 500
 
 
 def _rel_display(item: LocalFileItem) -> str:
-    """Relative path under the remote root, or plain filename.
-
-    Defensive: LocalFileItem.remote_rel_path is added by the core v3
-    work; getattr works whether or not that field has landed yet.
-    """
-    rel = getattr(item, "remote_rel_path", "") or ""
+    """Relative path under the remote root, or plain filename."""
+    rel = item.remote_rel_path or ""
     return rel.replace("\\", "/") if rel else Path(item.path).name
 
 
 def _set_rel(item: LocalFileItem, rel: str) -> None:
-    setattr(item, "remote_rel_path", rel.replace("\\", "/"))
+    item.remote_rel_path = rel.replace("\\", "/")
 
 
 class UiBridge(QObject):
@@ -192,7 +194,7 @@ class MainWindow(QMainWindow):
         # Conflict policy (v3 core): passed to the engine at
         # construction; later changes go through set_conflict_policy().
         self._conflict_policy = str(
-            getattr(config_manager, "conflict_policy", None)
+            config_manager.conflict_policy
             or config_manager.settings.get("conflict_policy", "rename")
             or "rename")
         if self._conflict_policy not in CONFLICT_LABELS:
@@ -266,6 +268,9 @@ class MainWindow(QMainWindow):
             pass
         self._thumb_gen = 0
         self._thumb_stop = threading.Event()
+        # v6 P1-5: how many thumbnail workers are currently alive
+        # (0 or 1) — _on_task_started waits for it to reach 0.
+        self._thumb_running = 0
         # v5 S10: follow the OS light/dark setting.
         self._follow_system_theme = bool(
             config_manager.settings.get("follow_system_theme", False))
@@ -286,6 +291,25 @@ class MainWindow(QMainWindow):
         self._task_bytes: Dict[str, int] = {}
         self._overall = {"total_bytes": 0, "task_count": 0, "done_count": 0,
                          "active": 0, "started_at": 0.0}
+        # v6 M10: set once a batch's completion notification fired, so
+        # one batch notifies once (reset in _reset_overall).
+        self._overall_notified = False
+        # v6 S6: last reported live speed per task (shown in the queue
+        # progress cell next to the percent).
+        self._task_speeds: Dict[str, float] = {}
+        # v6 M9: was this device offline the last time we looked?
+        # A probe that flips offline -> online triggers the
+        # disconnected-task auto-resume.
+        self._device_was_offline: Dict[str, bool] = {}
+        # v6 M1: devices whose remote *.uploading temps were already
+        # swept once this session (sweep runs on first probe-ok).
+        self._stale_temp_swept: set = set()
+        # v6 S5: queue status filter (None = all statuses).
+        self._queue_filter_status: Optional[str] = None
+        # v6 M6: recursive remote search on/off; S1: free-space text.
+        self._remote_search_recursive = False
+        self._free_space_text = "手机剩余空间：未知"
+        self._tray: Optional[QSystemTrayIcon] = None
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -325,8 +349,7 @@ class MainWindow(QMainWindow):
         # v5 M2: restore the persisted queue (pending + paused tasks)
         # before the first summary/empty-state update.
         self._restore_queue_from_disk()
-        # v5 M10: apply the persisted global speed limit, if the
-        # core v5 work has landed.
+        # v5 M10: apply the persisted global speed limit.
         self._apply_speed_limit(self._speed_limit_kbps())
         # v5 S7: apply the persisted retry policy the same way.
         _dl, _ul, _backoff = self._retry_settings_from_config()
@@ -340,8 +363,42 @@ class MainWindow(QMainWindow):
 
         if config_manager.load_warning:
             QMessageBox.warning(self, "配置恢复", config_manager.load_warning)
+        self._setup_tray()
         QTimer.singleShot(300, self.scan_all_devices)
         self._auto_refresh_timer.start(30000)
+
+    def _setup_tray(self):
+        """v6 M10: system-tray icon for completion notifications.
+        No tray on this desktop (offscreen / headless) → None, and
+        notifications fall back to the in-app toast."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = QApplication.instance().windowIcon()
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.SP_ComputerIcon)
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("WinFTPx — Windows FTP 文件传输")
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+    def _notify_completion(self, text: str):
+        """v6 M10: batch finished — tray balloon when there is a
+        tray, otherwise the normal toast."""
+        if self._tray is not None:
+            try:
+                self._tray.showMessage("WinFTPx", text,
+                                       QSystemTrayIcon.Information, 5000)
+                return
+            except Exception as exc:
+                debug_log(f"托盘通知失败: {exc!r}")
+        self._notify(text, 6000)
 
     # ------------------------------------------------------------------
     # Signals-blocking helper (nesting-safe: only the outermost call
@@ -467,6 +524,18 @@ class MainWindow(QMainWindow):
         self.queue_search_entry.textChanged.connect(
             lambda: self._queue_search_timer.start(200))
         qsearch.addWidget(self.queue_search_entry)
+        # v6 S5: filter the queue by task status.
+        qsearch.addWidget(QLabel("状态"))
+        self.queue_status_combo = QComboBox()
+        self.queue_status_combo.addItem("全部状态", None)
+        for label, status in [("待发送", "pending"), ("上传中", "uploading"),
+                              ("已暂停", "paused"), ("失败", "failed"),
+                              ("待确认", "attention"), ("完成", "done"),
+                              ("已跳过", "skipped")]:
+            self.queue_status_combo.addItem(label, status)
+        self.queue_status_combo.currentIndexChanged.connect(
+            self._on_queue_filter_changed)
+        qsearch.addWidget(self.queue_status_combo)
         ql.addLayout(qsearch)
         self.queue_empty_label = QLabel(
             "队列为空 — 把文件或文件夹拖到这里，或点“添加”/“添加文件夹”。")
@@ -529,13 +598,27 @@ class MainWindow(QMainWindow):
         rctx = QHBoxLayout()
         self.remote_path_label = QLabel(f"远程目录：{REMOTE_ROOT}")
         rctx.addWidget(self.remote_path_label)
+        # v6 S1: phone free space ("未知" when the server cannot say).
+        self.free_space_label = QLabel(self._free_space_text)
+        self.free_space_label.setObjectName("cardTitle")
+        rctx.addWidget(self.free_space_label)
         rctx.addStretch()
         rctx.addWidget(QLabel("搜索"))
         self.search_entry = QLineEdit()
         self.search_entry.setFixedWidth(160)
+        self.search_entry.setPlaceholderText("当前目录内筛选…")
         self.search_entry.textChanged.connect(
             lambda: self._search_timer.start(200))
         rctx.addWidget(self.search_entry)
+        # v6 M6: search the whole remote tree, not just this folder.
+        self.search_all_check = QCheckBox("搜全部子目录")
+        self.search_all_check.setToolTip(
+            "勾选后按回车，在整棵远程目录树里按文件名搜索")
+        self.search_all_check.toggled.connect(
+            lambda checked: self.search_entry.setPlaceholderText(
+                "搜全部子目录，按回车搜索…" if checked else "当前目录内筛选…"))
+        rctx.addWidget(self.search_all_check)
+        self.search_entry.returnPressed.connect(self._on_remote_search_enter)
         rl.addLayout(rctx)
         self.remote_empty_label = ClickableLabel("此文件夹为空")
         self.remote_empty_label.setObjectName("cardTitle")
@@ -580,6 +663,7 @@ class MainWindow(QMainWindow):
         mhead.addStretch()
         for text, fn in [("本地目录", lambda: self._open_in_explorer(LOCAL_ROOT)),
                          ("历史", lambda: self.show_history(None)),
+                         ("回收站", self._open_trash_dialog),
                          ("取消", self.engine.cancel_all)]:
             b = QPushButton(text)
             b.clicked.connect(fn)
@@ -745,13 +829,11 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             debug_log(f"配置保存失败: {exc!r}")
         # v5 M2: persist the queue (pending + paused tasks) alongside
-        # the config. No-op until the core v5 work lands.
-        saver = getattr(self.engine, "save_queue_to_disk", None)
-        if callable(saver):
-            try:
-                saver()
-            except Exception as exc:
-                debug_log(f"队列落盘失败: {exc!r}")
+        # the config.
+        try:
+            self.engine.save_queue_to_disk()
+        except Exception as exc:
+            debug_log(f"队列落盘失败: {exc!r}")
 
     def _queue_changed(self):
         """A queue mutation: schedule the debounced save (config +
@@ -769,101 +851,74 @@ class MainWindow(QMainWindow):
 
     def _classify(self, error_text: str):
         """(category, hint) for an error string, or (None, None) when
-        the core v5 classify_error has not landed yet (v5 S6)."""
-        if _classify_error is None or not error_text:
+        there is nothing to classify (v5 S6)."""
+        if not error_text:
             return None, None
         try:
-            category, hint = _classify_error(Exception(error_text))
+            category, hint = classify_error(Exception(error_text))
             return str(category or ""), str(hint or "")
         except Exception:
             return None, None
 
     def _speed_limit_kbps(self) -> int:
-        # v5 M10: the core v5 ConfigManager keeps this as an
-        # attribute (and in settings); read the attribute first.
-        value = getattr(self.config_manager, "speed_limit_kbps", None)
-        if value is None:
-            value = self.config_manager.settings.get("speed_limit_kbps", 0)
+        # v5 M10: the core ConfigManager keeps this as an attribute
+        # (and in settings); the attribute is the source of truth.
         try:
-            return max(0, int(value or 0))
+            return max(0, int(self.config_manager.speed_limit_kbps or 0))
         except (TypeError, ValueError):
             return 0
 
     def _set_speed_limit_kbps(self, kbps: int):
-        """Store the limit where the core expects it (attribute when
-        the core v5 work has landed, settings dict otherwise)."""
+        """Store the limit where the core expects it: the attribute
+        and the settings dict, both."""
         kbps = max(0, int(kbps))
-        if hasattr(self.config_manager, "speed_limit_kbps"):
-            self.config_manager.speed_limit_kbps = kbps
+        self.config_manager.speed_limit_kbps = kbps
         self.config_manager.settings["speed_limit_kbps"] = kbps
 
     def _retry_settings_from_config(self):
         """(download_attempts, upload_attempts, backoff_seconds) —
         total attempts, 1 = no retry (core v5 config model)."""
-        def _int_attr(name, key, default):
-            value = getattr(self.config_manager, name, None)
-            if value is None:
-                value = self.config_manager.settings.get(key, default)
+        def _int_attr(value, default):
             try:
                 return max(1, min(5, int(value or default)))
             except (TypeError, ValueError):
                 return default
 
-        def _float_attr(name, key, default):
-            value = getattr(self.config_manager, name, None)
-            if value is None:
-                value = self.config_manager.settings.get(key, default)
+        def _float_attr(value, default):
             try:
-                return max(0.0, float(value or default))
+                return max(0.1, float(value or default))
             except (TypeError, ValueError):
                 return default
 
-        return (_int_attr("retry_download_attempts",
-                          "retry_download_attempts", 3),
-                _int_attr("retry_upload_attempts",
-                          "retry_upload_attempts", 2),
-                _float_attr("retry_base_seconds",
-                            "retry_backoff_seconds", 0.5))
+        return (_int_attr(self.config_manager.retry_download_attempts, 3),
+                _int_attr(self.config_manager.retry_upload_attempts, 2),
+                _float_attr(self.config_manager.retry_base_seconds, 0.5))
 
     def _apply_retry_settings(self, download_attempts: int,
                               upload_attempts: int, backoff_seconds: float):
-        """v5 S7: persist the retry policy and push it to the engine
-        (set_retry_settings, once the core v5 work lands)."""
+        """v5 S7: persist the retry policy and push it to the engine.
+        The core clamps the backoff to >= 0.1 s, so the UI does too."""
         download_attempts = max(1, min(5, int(download_attempts)))
         upload_attempts = max(1, min(5, int(upload_attempts)))
-        backoff_seconds = max(0.0, float(backoff_seconds))
-        for attr, key, value in (
-                ("retry_download_attempts", "retry_download_attempts",
-                 download_attempts),
-                ("retry_upload_attempts", "retry_upload_attempts",
-                 upload_attempts),
-                ("retry_base_seconds", "retry_backoff_seconds",
-                 backoff_seconds)):
-            if hasattr(self.config_manager, attr):
-                setattr(self.config_manager, attr, value)
-            self.config_manager.settings[key] = value
-        setter = getattr(self.engine, "set_retry_settings", None)
-        if callable(setter):
-            try:
-                setter(download_attempts, upload_attempts, backoff_seconds)
-            except TypeError:
-                try:
-                    setter(retry_download_attempts=download_attempts,
-                           retry_upload_attempts=upload_attempts,
-                           retry_base_seconds=backoff_seconds)
-                except Exception as exc:
-                    debug_log(f"设置重试策略失败: {exc!r}")
-            except Exception as exc:
-                debug_log(f"设置重试策略失败: {exc!r}")
+        backoff_seconds = max(0.1, float(backoff_seconds))
+        self.config_manager.retry_download_attempts = download_attempts
+        self.config_manager.retry_upload_attempts = upload_attempts
+        self.config_manager.retry_base_seconds = backoff_seconds
+        self.config_manager.settings["retry_download_attempts"] = download_attempts
+        self.config_manager.settings["retry_upload_attempts"] = upload_attempts
+        self.config_manager.settings["retry_backoff_seconds"] = backoff_seconds
+        try:
+            self.engine.set_retry_settings(download_attempts,
+                                           upload_attempts, backoff_seconds)
+        except Exception as exc:
+            debug_log(f"设置重试策略失败: {exc!r}")
 
     def _apply_speed_limit(self, kbps: int):
         """v5 M10: global speed limit (0 = unlimited)."""
-        setter = getattr(self.engine, "set_speed_limit", None)
-        if callable(setter):
-            try:
-                setter(max(0, int(kbps)))
-            except Exception as exc:
-                debug_log(f"设置限速失败: {exc!r}")
+        try:
+            self.engine.set_speed_limit(max(0, int(kbps)))
+        except Exception as exc:
+            debug_log(f"设置限速失败: {exc!r}")
 
     def _system_theme_dark(self) -> Optional[bool]:
         """System light/dark, or None when Qt cannot tell (v5 S10)."""
@@ -934,8 +989,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------
     # Runtime settings — actually applied (v2 left TTL / flush delay
-    # as placebos). Uses core setters when they exist, otherwise the
-    # attributes the core reads / will read.
+    # as placebos).
     # ------------------------------------------------------------------
     def _apply_runtime_settings(self, runtime: Dict):
         validated = self.config_manager._validated_runtime_settings(runtime)
@@ -943,11 +997,7 @@ class MainWindow(QMainWindow):
         self.engine.apply_runtime(validated["max_parallel_transfers"],
                                   validated["progress_ui_interval_ms"])
         delay = validated["history_flush_delay_ms"] / 1000.0
-        hm = self.history_manager
-        if hasattr(hm, "set_flush_delay"):
-            hm.set_flush_delay(delay)
-        else:
-            hm.flush_delay_seconds = delay
+        self.history_manager.set_flush_delay(delay)
         ttl = validated["connection_health_ttl_seconds"]
         for conn in list(self.connections.connections.values()):
             if hasattr(conn, "set_health_ttl"):
@@ -956,18 +1006,14 @@ class MainWindow(QMainWindow):
                 setattr(conn, "health_ttl_seconds", ttl)
 
     def _apply_conflict_policy(self, policy: str):
-        """Apply a conflict policy everywhere: engine (live, via the
-        v3 setter), config (persisted on save), and this window's copy."""
+        """Apply a conflict policy everywhere: engine (live), config
+        (persisted on save), and this window's copy."""
         if policy not in CONFLICT_LABELS:
             policy = "rename"
         self._conflict_policy = policy
         self.config_manager.settings["conflict_policy"] = policy
-        setter = getattr(self.engine, "set_conflict_policy", None)
-        if callable(setter):
-            setter(policy)
-        setter = getattr(self.config_manager, "set_conflict_policy", None)
-        if callable(setter):
-            setter(policy)
+        self.engine.set_conflict_policy(policy)
+        self.config_manager.set_conflict_policy(policy)
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -1026,7 +1072,10 @@ class MainWindow(QMainWindow):
     def _update_summary(self):
         self._sync_header_check(self.queue_table)
         self._sync_header_check(self.remote_table)
-        online = sum(1 for s in self.device_status.values() if "在线" in s)
+        # v6 P1-2: "在线" in s also matched "● 离线 · 上次在线 …" —
+        # an offline device was counted as online.
+        online = sum(1 for s in self.device_status.values()
+                     if s.startswith("● 在线"))
         selected = len(self.selected_devices())
         active = sum(1 for i in self.local_files if i.status != "done")
         checked = sum(1 for i in self.local_files if i.checked)
@@ -1045,8 +1094,16 @@ class MainWindow(QMainWindow):
 
     def _update_empty_states(self):
         self.queue_empty_label.setVisible(len(self.local_files) == 0)
-        self.remote_empty_label.setVisible(
-            bool(self.active_device_id) and len(self.remote_files) == 0)
+        # v6 P2: with no device selected the remote area used to be a
+        # blank table — say so and what to do about it.
+        if not self.active_device_id:
+            self.remote_empty_label.setText(
+                "未选择设备 — 请先在左侧勾选一台设备")
+            self.remote_empty_label.setVisible(True)
+        else:
+            if not self._remote_load_failed:
+                self.remote_empty_label.setText("此文件夹为空")
+            self.remote_empty_label.setVisible(len(self.remote_files) == 0)
         self.device_empty_label.setVisible(len(self.devices) == 0)
 
     # ------------------------------------------------------------------
@@ -1092,11 +1149,25 @@ class MainWindow(QMainWindow):
         self._task_bytes.clear()
         self._overall = {"total_bytes": 0, "task_count": 0, "done_count": 0,
                          "active": 0, "started_at": 0.0}
+        self._overall_notified = False
 
     def _update_overall_status(self, current_speed: float = 0.0):
         total = self._overall["total_bytes"]
         if total <= 0 and self._overall["task_count"] == 0:
             self.statusBar().showMessage("就绪")
+            return
+        # v6 P2: once a batch is fully done the status bar goes back
+        # to "就绪" instead of showing the finished totals forever;
+        # v6 M10: that same moment fires one completion notification.
+        if self._overall["active"] == 0 \
+                and self._overall["done_count"] > 0 \
+                and self._overall["done_count"] >= self._overall["task_count"]:
+            self.statusBar().showMessage("就绪")
+            if not self._overall_notified:
+                self._overall_notified = True
+                self._notify_completion(
+                    f"传输完成：{self._overall['done_count']} 个任务，"
+                    f"共 {format_size(total)}")
             return
         done = sum(self._task_bytes.values())
         elapsed = max(time.monotonic() - self._overall["started_at"], 0.001) \
@@ -1133,34 +1204,44 @@ class MainWindow(QMainWindow):
             threading.Thread(target=self._expand_dropped_paths, args=(paths,),
                              daemon=True).start()
 
-    def _collect_entries(self, paths: List[Path]) -> List[Tuple[Path, str]]:
-        """(local path, remote relative path) pairs. A dropped folder
-        expands to its files with paths relative to that folder, so
-        the folder structure survives the upload instead of being
-        flattened (v2 flattened everything to bare filenames)."""
+    def _collect_entries(self, paths: List[Path]) -> Tuple[List[Tuple[Path, str]], bool]:
+        """(local path, remote relative path) pairs + whether the
+        input was cut off at MAX_DROP_FILES. A dropped folder expands
+        to its files with paths relative to that folder, so the folder
+        structure survives the upload instead of being flattened (v2
+        flattened everything to bare filenames). Truncated is True
+        only when an entry past the cap was actually seen — exactly
+        MAX_DROP_FILES files is a complete drop, not a cut-off."""
         entries: List[Tuple[Path, str]] = []
+        truncated = False
         for path in paths:
             try:
                 if path.is_file():
-                    entries.append((path, path.name))
+                    if len(entries) >= MAX_DROP_FILES:
+                        truncated = True
+                    else:
+                        entries.append((path, path.name))
                 elif path.is_dir():
                     for root, dirs, names in os.walk(path, followlinks=False):
                         dirs[:] = [d for d in dirs
                                    if not (Path(root) / d).is_symlink()]
                         for name in names:
+                            if len(entries) >= MAX_DROP_FILES:
+                                truncated = True
+                                break
                             child = Path(root) / name
                             entries.append((child, child.relative_to(path).as_posix()))
-                            if len(entries) >= MAX_DROP_FILES:
-                                break
-                        if len(entries) >= MAX_DROP_FILES:
+                        if truncated:
                             break
             except Exception as exc:
                 debug_log(f"处理拖拽路径出错: {path} {exc}")
-        return entries
+        return entries, truncated
 
     def _expand_dropped_paths(self, paths: List[Path]):
-        entries = self._collect_entries(paths)
-        if len(entries) >= MAX_DROP_FILES:
+        entries, truncated = self._collect_entries(paths)
+        # v6 P2: exactly 5000 files is a complete drop, not a cut-off
+        # — only warn when the input was actually truncated.
+        if truncated:
             self.bridge.invoke.emit(
                 lambda: self._notify(f"拖入文件过多，仅加入前 {MAX_DROP_FILES} 个", 6000))
         if entries:
@@ -1170,7 +1251,10 @@ class MainWindow(QMainWindow):
                 lambda: self._notify("拖入的文件夹为空或无法读取，没有加入任何文件", 5000))
 
     def _expand_folder(self, folder: Path):
-        entries = self._collect_entries([folder])
+        entries, truncated = self._collect_entries([folder])
+        if truncated:
+            self.bridge.invoke.emit(
+                lambda: self._notify(f"文件夹文件过多，仅加入前 {MAX_DROP_FILES} 个", 6000))
         if entries:
             self.bridge.invoke.emit(lambda e=entries: self.add_file_entries(e))
         else:
@@ -1188,7 +1272,11 @@ class MainWindow(QMainWindow):
         with self._signals_blocked(self.device_list):
             self.device_list.clear()
             self.device_widgets.clear()
-            for device in self.devices:
+            # v6 S3: pinned devices first, then by group, then name.
+            # Display order only — self.devices keeps its stored order.
+            for device in sorted(
+                    self.devices,
+                    key=lambda d: (not d.pinned, d.group or "", d.display_name)):
                 if not device.enabled:
                     self.device_status[device.id] = "● 已停用"
                 item = QListWidgetItem()
@@ -1200,10 +1288,16 @@ class MainWindow(QMainWindow):
                 checkbox.setChecked(checked_before.get(device.id, False))
                 checkbox.toggled.connect(
                     lambda checked, did=device.id: self._on_device_toggled(did, checked))
-                name_label = QLabel(device.display_name)
+                pin = "📌 " if device.pinned else ""
+                group = f" · {device.group}" if device.group else ""
+                name_label = QLabel(f"{pin}{device.display_name}{group}")
                 name_label.setStyleSheet("font-weight: bold;")
+                if device.note:
+                    name_label.setToolTip(device.note)
                 addr_label = QLabel(f"{device.host} : {device.port}")
                 addr_label.setObjectName("cardTitle")
+                if device.note:
+                    addr_label.setToolTip(device.note)
                 status_label = QLabel(self.device_status.get(device.id, "● 未连接"))
                 text_col = QVBoxLayout()
                 text_col.setContentsMargins(0, 0, 0, 0)
@@ -1284,14 +1378,11 @@ class MainWindow(QMainWindow):
 
     def _mark_device_seen(self, device_id: str):
         """v5 M9: record when a device was last seen online
-        (Device.last_seen, "YYYY-MM-DD HH:MM"). setattr so it works
-        before the core v5 Device gains the field; persisting it
-        needs the core config.py update, like username/password."""
+        (Device.last_seen, "YYYY-MM-DD HH:MM")."""
         device = next((d for d in self.devices if d.id == device_id), None)
         if device is None:
             return
-        setattr(device, "last_seen",
-                datetime.datetime.now().strftime("%Y-%m-%d %H:%M"))
+        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         self._save_timer.start(500)
 
     def _apply_device_grey(self, device_id: str, grey: bool):
@@ -1308,7 +1399,7 @@ class MainWindow(QMainWindow):
         # its row is greyed out so it is easy to spot at a glance.
         if "离线" in status and "上次在线" not in status:
             device = next((d for d in self.devices if d.id == device_id), None)
-            last = getattr(device, "last_seen", "") if device else ""
+            last = device.last_seen if device else ""
             if last:
                 status = f"● 离线 · 上次在线 {last}"
         self.device_status[device_id] = status
@@ -1316,6 +1407,11 @@ class MainWindow(QMainWindow):
         if entry:
             entry["status_label"].setText(status)
         self._apply_device_grey(device_id, "离线" in status)
+        # v6 M9: remember the offline→online edge for auto-resume.
+        if "离线" in status:
+            self._device_was_offline[device_id] = True
+        elif status.startswith("● 在线"):
+            self._device_was_offline[device_id] = False
         self._update_summary()
 
     def _set_active_device(self, device: Device):
@@ -1323,7 +1419,7 @@ class MainWindow(QMainWindow):
         self._refresh_active_label()
         # v4: restore the device's last remote directory; a device
         # with no remembered directory starts at the root.
-        last = getattr(device, "last_remote_dir", "") or ""
+        last = device.last_remote_dir or ""
         if last.startswith(REMOTE_ROOT):
             self._navigate_remote_dir(last)
         else:
@@ -1382,16 +1478,30 @@ class MainWindow(QMainWindow):
             if self._is_busy_error(exc):
                 return
             conn.close()
+            # v6 S4: say WHY it looks offline, in human words, not
+            # just "● 离线" — the classified category is the reason.
+            category, _hint = self._classify(str(exc))
+            reason = f"（{category}）" if category and category != "未知" else ""
             self.bridge.invoke.emit(
-                lambda did=device.id: self._set_device_status(did, "● 离线"))
+                lambda did=device.id, r=reason:
+                    self._set_device_status(did, f"● 离线{r}"))
         finally:
             self._probing.discard(device.id)
 
     def _on_probe_ok(self, device: Device, elapsed_ms: float):
         debug_log(f"设备 {device.id} 在线，探测耗时 {elapsed_ms:.0f} ms")
+        # v6 M9: a device that was offline and is back — retry the
+        # tasks that failed because the connection dropped.
+        was_offline = self._device_was_offline.get(device.id, False)
+        self._device_was_offline[device.id] = False
         self._mark_device_seen(device.id)
         self._set_device_status(device.id, "● 在线")
         self._maybe_update_device_name(device)
+        if was_offline:
+            self._maybe_auto_resume(device)
+        # v6 M1: sweep this device's expired remote *.uploading temps
+        # once per session (runs in a worker thread).
+        self._sweep_stale_temps(device)
         # Auto-activate only once, at startup. If the user has already
         # unchecked everything, do not re-check a device for them.
         if not self._auto_activated_done and self.active_device_id is None:
@@ -1399,6 +1509,52 @@ class MainWindow(QMainWindow):
             self._set_device_checked(device.id, True)
             self._set_active_device(device)
         self._update_summary()
+
+    def _maybe_auto_resume(self, device: Device):
+        """v6 M9: when a device comes back online, retry the tasks
+        that failed because the connection dropped. Manually cancelled
+        or paused tasks are never touched (the engine only retries
+        failures classified as "断线")."""
+        try:
+            retried = int(self.engine.retry_disconnected_failed() or 0)
+        except Exception as exc:
+            debug_log(f"断线自动续传失败: {exc!r}")
+            return
+        if retried > 0:
+            self._notify(f"{device.display_name} 已重新上线，{retried} 个断线任务自动继续")
+            self._update_summary()
+
+    def _sweep_stale_temps(self, device: Device):
+        """v6 M1: once per device per session, delete remote
+        *.uploading temps older than temp_max_age_days. Runs in a
+        worker thread — it does FTP I/O and must never block the UI."""
+        if device.id in self._stale_temp_swept:
+            return
+        self._stale_temp_swept.add(device.id)
+        max_age = max(1, int(self.config_manager.temp_max_age_days or 7))
+
+        def _run():
+            try:
+                removed = int(self.engine.cleanup_stale_temps(device, max_age) or 0)
+            except Exception as exc:
+                debug_log(f"清理过期临时文件失败: {exc!r}")
+                return
+            if removed > 0:
+                self.bridge.invoke.emit(
+                    lambda n=removed, d=device: self._notify(
+                        f"已清理 {d.display_name} 上 {n} 个过期临时文件"))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _cleanup_remote_stale_temps(self):
+        """v6 M1: manual trigger for the active device."""
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        self._stale_temp_swept.discard(device.id)
+        self._sweep_stale_temps(device)
+        self._notify(f"正在清理 {device.display_name} 上的过期临时文件……")
 
     def _maybe_update_device_name(self, device: Device):
         if device.name:
@@ -1516,13 +1672,35 @@ class MainWindow(QMainWindow):
                 self, "局域网扫描不可用", "核心模块 lan_scan 未提供，无法扫描局域网。")
             return
         self._lan_scan_first_found = False
+        # v6 S2: recently used scan prefixes (at most 3, newest first).
+        recent = self._recent_scan_prefixes()
         dlg = LanScanDialog(self, prefix, scan_fn,
-                            self._on_lan_found, self._on_lan_scan_finished)
+                            self._on_lan_found, self._on_lan_scan_finished,
+                            recent_prefixes=recent)
         self._lan_scan_dialog = dlg
         dlg.finished.connect(lambda _r: setattr(self, "_lan_scan_dialog", None))
         dlg.show()
         # v5 U3: no auto-scan — the dialog has a 开始扫描 button so
         # the user can edit the prefix first.
+
+    def _recent_scan_prefixes(self) -> List[str]:
+        try:
+            value = self._settings.value("recentScanPrefixes", [])
+        except Exception:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        return [str(p) for p in (value or []) if p][:3]
+
+    def _remember_scan_prefix(self, prefix: str):
+        if not prefix:
+            return
+        recent = [p for p in self._recent_scan_prefixes() if p != prefix]
+        recent.insert(0, prefix)
+        try:
+            self._settings.setValue("recentScanPrefixes", recent[:3])
+        except Exception as exc:
+            debug_log(f"保存扫描网段失败: {exc!r}")
 
     def _schedule_device_rebuild(self):
         """v5: rebuild the device list 400 ms after the last found
@@ -1546,6 +1724,9 @@ class MainWindow(QMainWindow):
         if existing is not None:
             if existing.enabled:
                 self._set_device_status(existing.id, "● 在线")
+                # v6 P2: a scan that finds an already-known device is
+                # still a sighting — update its last_seen too.
+                self._mark_device_seen(existing.id)
             target = existing
         else:
             # Suffix must be a plain 0–255 octet (Device validates it):
@@ -1586,6 +1767,10 @@ class MainWindow(QMainWindow):
         self._device_rebuild_timer.stop()
         self._rebuild_device_list()
         self._save_config_now()
+        # v6 S2: remember the prefix that was just scanned.
+        dlg = self._lan_scan_dialog
+        if dlg is not None:
+            self._remember_scan_prefix(dlg._prefix)
         if cancelled:
             self._notify(f"扫描已取消，已发现 {count} 台 FTP 设备")
         else:
@@ -1647,7 +1832,7 @@ class MainWindow(QMainWindow):
         device = next((d for d in self.devices
                        if d.id == self.active_device_id), None)
         if device is not None:
-            setattr(device, "last_remote_dir", remote_dir)
+            device.last_remote_dir = remote_dir
             self._save_timer.start(500)
         self.refresh_active_device()
 
@@ -1682,12 +1867,7 @@ class MainWindow(QMainWindow):
                          args=(device, remote_dir), daemon=True).start()
 
     def _list_remote_files(self, conn, remote_dir: str) -> List[RemoteFile]:
-        """list_files(remote_dir) when the core supports it, else the
-        old root-only list_files(). Stale-core fallback, not a crash."""
-        try:
-            return conn.list_files(remote_dir)
-        except TypeError:
-            return conn.list_files()
+        return conn.list_files(remote_dir)
 
     def _list_remote_worker(self, device: Device, remote_dir: str):
         try:
@@ -1695,9 +1875,18 @@ class MainWindow(QMainWindow):
             started = time.perf_counter()
             files = self._list_remote_files(conn, remote_dir)
             elapsed = (time.perf_counter() - started) * 1000
+            # v6 S1: phone free space, best-effort — None means the
+            # server cannot say, and the UI shows "未知", never a
+            # made-up number.
+            free_space = None
+            try:
+                free_space = conn.free_space()
+            except Exception as exc:
+                debug_log(f"读取剩余空间失败: {exc!r}")
             self.bridge.invoke.emit(
-                lambda f=files, d=device, e=elapsed, rd=remote_dir:
-                    self._display_remote_files(f, d, e, rd))
+                lambda f=files, d=device, e=elapsed, rd=remote_dir,
+                fs=free_space:
+                    self._display_remote_files(f, d, e, rd, fs))
         except Exception as exc:
             debug_log(f"列出远程文件失败: {exc!r}")
             self.bridge.invoke.emit(
@@ -1727,10 +1916,16 @@ class MainWindow(QMainWindow):
         self.remote_empty_label.setCursor(Qt.PointingHandCursor)
         self._update_empty_states()
         if remote_dir != REMOTE_ROOT:
+            # v6 P2: only leave the directory when the failure says
+            # the directory itself is gone; a transient failure
+            # (dropped connection / timeout) keeps the user where
+            # they were, so a retry can succeed in place.
+            category, _hint = self._classify(str(exc))
+            if category in ("断线", "超时"):
+                return
             device = next((d for d in self.devices if d.id == device_id), None)
-            if device is not None and \
-                    getattr(device, "last_remote_dir", "") == remote_dir:
-                setattr(device, "last_remote_dir", "")
+            if device is not None and device.last_remote_dir == remote_dir:
+                device.last_remote_dir = ""
             self._notify(f"上次目录 {remote_dir} 不可用，已回到根目录", 5000)
             self._navigate_remote_dir(REMOTE_ROOT)
         else:
@@ -1743,7 +1938,8 @@ class MainWindow(QMainWindow):
             self._update_empty_states()
 
     def _display_remote_files(self, files, device: Device, elapsed_ms: float,
-                              remote_dir: Optional[str] = None):
+                              remote_dir: Optional[str] = None,
+                              free_space: Optional[int] = None):
         if remote_dir is None:
             remote_dir = self.current_remote_dir
         if remote_dir != self.current_remote_dir:
@@ -1755,6 +1951,13 @@ class MainWindow(QMainWindow):
         self._remote_load_failed = False
         self.remote_empty_label.setText("此文件夹为空")
         self.remote_empty_label.setCursor(Qt.ArrowCursor)
+        # v6 S1: free space for THIS device (stale listings are
+        # rejected above, so this cannot show another device's space).
+        if isinstance(free_space, (int, float)) and free_space >= 0:
+            self._free_space_text = f"手机剩余空间：{format_size(free_space)}"
+        else:
+            self._free_space_text = "手机剩余空间：未知"
+        self.free_space_label.setText(self._free_space_text)
         old_checked = dict(self.file_checked)
         self.remote_files = files
         # Preserve checks across refreshes, restored by filename.
@@ -1899,6 +2102,14 @@ class MainWindow(QMainWindow):
 
     def _thumbnail_worker(self, device: Device, remote_dir: str,
                           images, gen: int, stop: threading.Event):
+        self._thumb_running += 1
+        try:
+            self._thumbnail_worker_body(device, remote_dir, images, gen, stop)
+        finally:
+            self._thumb_running -= 1
+
+    def _thumbnail_worker_body(self, device: Device, remote_dir: str,
+                               images, gen: int, stop: threading.Event):
         conn = self.connections.get(device.id)
         for entry, rel in images:
             if stop.is_set() or gen != self._thumb_gen or self._closing:
@@ -1914,7 +2125,10 @@ class MainWindow(QMainWindow):
             # control connection is shared with the engine.
             if self._overall["active"] > 0 or conn.is_busy:
                 return
-            tmp_path = cache_path.with_suffix(".tmp")
+            # v6 P1-5: the temp file carries the worker generation, so
+            # two generations can never share (and clobber) one .tmp.
+            tmp_path = cache_path.with_name(
+                f"{cache_path.stem}.g{gen}.tmp")
             try:
                 conn.download(rel, tmp_path, lambda *a: None,
                               remote_size=entry.size)
@@ -1992,7 +2206,7 @@ class MainWindow(QMainWindow):
             return
         keys = {1: "name", 2: "size", 3: "modified", 4: "type"}
         key = keys.get(col, "name")
-        if getattr(self, "_remote_sort_key", None) == key:
+        if self._remote_sort_key == key:
             self._remote_sort_reverse = not self._remote_sort_reverse
         else:
             self._remote_sort_key = key
@@ -2063,9 +2277,114 @@ class MainWindow(QMainWindow):
             menu.addAction("复制远程路径",
                            lambda: self._copy_remote_path(name))
         menu.addAction("重命名", lambda: self._rename_remote_entry(name))
+        # v6 M4/M5: batch operations on the checked remote entries.
+        menu.addSeparator()
+        menu.addAction("批量重命名选中…", self._batch_rename_remote)
+        menu.addAction("移动选中到文件夹…", self._move_remote_selected)
+        menu.addAction("删除选中", self._delete_remote_selected)
+        menu.addSeparator()
         menu.addAction("全选", lambda: self.set_all_files(True))
         menu.addAction("全不选", lambda: self.set_all_files(False))
         menu.exec(self.remote_table.mapToGlobal(pos))
+
+    def _checked_remote_entries(self) -> List[RemoteFile]:
+        """Checked remote entries (files and folders)."""
+        return [f for f in self.remote_files if self.file_checked.get(f.name, False)]
+
+    def _batch_rename_remote(self):
+        """v6 M4: rename every checked remote entry in one dialog.
+        New names come from utils.rename_with_rule; each rename goes
+        through engine.rename_remote; a failure is reported per file
+        and never aborts the rest of the batch. Conflicts follow the
+        global conflict policy (the engine applies it)."""
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        entries = self._checked_remote_entries()
+        if not entries:
+            QMessageBox.warning(self, "没有选择文件", "请先勾选要重命名的文件或文件夹。")
+            return
+        dlg = BatchRenameDialog(self, [e.name for e in entries])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        pairs = dlg.pairs()
+        if not pairs:
+            self._notify("没有名称需要改动")
+            return
+        failures = []
+        for old_name, new_name in pairs:
+            try:
+                self.engine.rename_remote(
+                    device, self._remote_full_path(old_name), new_name)
+            except ValueError as exc:
+                failures.append(f"{old_name}：{exc}")
+            except Exception as exc:
+                failures.append(f"{old_name}：{compact_error(exc)}")
+        if failures:
+            QMessageBox.warning(
+                self, "部分重命名失败",
+                "以下项目重命名失败，其余已提交：\n" + "\n".join(failures))
+        else:
+            self._notify(f"已提交 {len(pairs)} 个重命名")
+
+    def _move_remote_selected(self):
+        """v6 M5: move every checked remote entry into another folder
+        (RNFR/RNTO across directories, via engine.move_remote)."""
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        entries = self._checked_remote_entries()
+        if not entries:
+            QMessageBox.warning(self, "没有选择文件", "请先勾选要移动的文件或文件夹。")
+            return
+        subdirs = [f.name for f in self.remote_files if f.is_dir]
+        dlg = MoveRemoteDialog(self, self._remote_rel_dir(), subdirs,
+                               [e.name for e in entries])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        target_dir = dlg.target_dir()
+        if target_dir == self._remote_rel_dir():
+            self._notify("目标文件夹就是当前文件夹，无需移动")
+            return
+        moved = 0
+        for entry in entries:
+            old_path = self._remote_full_path(entry.name)
+            new_path = (f"{REMOTE_ROOT}{target_dir}/{entry.name}"
+                        if target_dir else f"{REMOTE_ROOT}{entry.name}")
+            try:
+                self.engine.move_remote(device, old_path, new_path)
+                moved += 1
+            except ValueError as exc:
+                QMessageBox.warning(self, "移动失败",
+                                    f"{entry.name}：{exc}")
+                return
+        if moved:
+            self._notify(f"已提交 {moved} 个移动")
+
+    def _delete_remote_selected(self):
+        """v6 S8: delete every checked remote entry, with the count
+        and total size in the confirm dialog."""
+        entries = self._checked_remote_entries()
+        if not entries:
+            QMessageBox.warning(self, "没有选择文件", "请先勾选要删除的文件或文件夹。")
+            return
+        files = [e for e in entries if not e.is_dir]
+        dirs = [e for e in entries if e.is_dir]
+        total = sum(e.size for e in files)
+        text = (f"确定删除选中的 {len(entries)} 个项目吗？"
+                f"（文件 {len(files)} 个，共 {format_size(total)}"
+                + (f"；文件夹 {len(dirs)} 个" if dirs else "")
+                + "）\n删除前会先备份文件到本地回收站（文件夹不备份）。"
+                  "\n只能删除空文件夹，非空文件夹会被服务器拒绝。")
+        if QMessageBox.question(self, "删除远程项目", text) != QMessageBox.Yes:
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        for entry in entries:
+            self._delete_remote_entry_confirmed(device, entry)
 
     def _rename_remote_entry(self, name: str):
         """v4: rename a remote file or folder. The engine validates
@@ -2087,12 +2406,9 @@ class MainWindow(QMainWindow):
             return
         if new_name == name:
             return
-        renamer = getattr(self.engine, "rename_remote", None)
-        if not callable(renamer):
-            QMessageBox.warning(self, "重命名不可用", "当前核心暂不支持重命名。")
-            return
         try:
-            renamer(device, self._remote_full_path(name), new_name)
+            self.engine.rename_remote(device, self._remote_full_path(name),
+                                      new_name)
         except ValueError as exc:
             QMessageBox.warning(self, "名称无效", str(exc))
 
@@ -2140,7 +2456,12 @@ class MainWindow(QMainWindow):
         total = self.engine.enqueue_downloads(list(entries), device)
         self._overall["task_count"] += total
         extra = "（文件夹内容在后台展开入队）" if any(e.is_dir for e in entries) else ""
-        self._notify(f"已加入 {total} 个下载任务{extra}")
+        # v6 S7: pre-transfer estimate — how much is about to move
+        # (folders expand in the background, so their size is unknown
+        # yet and excluded from the total).
+        total_bytes = sum(e.size for e in entries if not e.is_dir)
+        self._notify(
+            f"已加入 {total} 个下载任务{extra}，共 {format_size(total_bytes)}")
 
     # -- remote create / delete (worker thread, UI never blocks) ---------
     def _create_remote_folder(self):
@@ -2163,80 +2484,59 @@ class MainWindow(QMainWindow):
         # thread; the result comes back via on_remote_operation.
         rel_dir = self._remote_rel_dir()
         rel_name = f"{rel_dir}/{name}" if rel_dir else name
-        creator = getattr(self.engine, "create_remote_folder", None)
-        if callable(creator):
-            creator(device, rel_name)
-        else:  # pragma: no cover - stale core fallback
-            threading.Thread(target=self._create_remote_folder_worker,
-                             args=(device, self._remote_full_path(name), name),
-                             daemon=True).start()
-
-    def _create_remote_folder_worker(self, device: Device, path: str, name: str):
-        """Stale-core fallback: raw FTP MKD (no engine reporting)."""
-        conn = self.connections.get(device.id)
-        try:
-            conn.ensure_connected()
-            assert conn.ftp is not None
-            conn.ftp.mkd(path)
-            self.bridge.invoke.emit(
-                lambda: (self._notify(f"已创建文件夹：{name}"),
-                         self.refresh_active_device()))
-        except Exception as exc:
-            debug_log(f"创建远程文件夹失败: {exc!r}")
-            self.bridge.invoke.emit(
-                lambda ex=exc: QMessageBox.critical(
-                    self, "创建文件夹失败",
-                    f"服务器返回：\n{ex}"))
+        self.engine.create_remote_folder(device, rel_name)
 
     def _delete_remote_entry(self, name: str, is_dir: bool):
-        kind = "文件夹" if is_dir else "文件"
-        hint = "\n只能删除空文件夹，非空文件夹会被服务器拒绝。" if is_dir else ""
-        if QMessageBox.question(
-                self, "删除远程" + kind,
-                f"确定删除远程{kind}“{name}”吗？此操作不可恢复。{hint}") != QMessageBox.Yes:
-            return
         device = next((d for d in self.devices if d.id == self.active_device_id), None)
         if not device:
             return
         entry = next((x for x in self.remote_files if x.name == name), None)
         if entry is None:
             entry = RemoteFile(name, 0, "", is_dir)
+        kind = "文件夹" if is_dir else "文件"
+        # v6 S8: the confirm names the size, so deleting a 2 GB video
+        # does not feel like deleting a 2 KB text file.
+        size_text = f"，大小 {format_size(entry.size)}" if not is_dir and entry.size else ""
+        hint = "\n只能删除空文件夹，非空文件夹会被服务器拒绝。" if is_dir else ""
+        backup_note = "删除前会先备份到本地回收站。" if not is_dir else ""
+        if QMessageBox.question(
+                self, "删除远程" + kind,
+                f"确定删除远程{kind}“{name}”吗？{size_text}{hint}\n{backup_note}") != QMessageBox.Yes:
+            return
+        self._delete_remote_entry_confirmed(device, entry)
+
+    def _delete_remote_entry_confirmed(self, device: Device, entry: RemoteFile):
+        """Delete one remote entry, backing a file up to the local
+        trash first (v6 M8). If the backup fails, the delete does not
+        happen — the file is safer on the phone than in a half-written
+        trash copy. Non-empty directories are still refused by the
+        server (RMD), as before."""
         # Engine API (v3 core): delete_remote_files(device, [RemoteFile])
         # runs in a worker thread; each result comes back via
         # on_remote_operation. The entry carries rel_path, which the
         # engine uses as the path relative to REMOTE_ROOT.
-        deleter = getattr(self.engine, "delete_remote_files", None)
-        if callable(deleter):
-            deleter(device, [entry])
-        else:  # pragma: no cover - stale core fallback
-            threading.Thread(target=self._delete_remote_worker,
-                             args=(device, self._remote_full_path(name), name,
-                                   is_dir), daemon=True).start()
-
-    def _delete_remote_worker(self, device: Device, path: str, name: str, is_dir: bool):
-        """Stale-core fallback: raw FTP DELE / RMD (no engine reporting)."""
-        conn = self.connections.get(device.id)
-        try:
-            conn.ensure_connected()
-            assert conn.ftp is not None
-            if is_dir:
-                conn.ftp.rmd(path)
-            else:
-                conn.ftp.delete(path)
-            self.bridge.invoke.emit(
-                lambda: (self._notify(f"已删除：{name}"),
-                         self.refresh_active_device()))
-        except Exception as exc:
-            # Show the server's own error verbatim (e.g. non-empty dir).
-            debug_log(f"删除远程失败: {exc!r}")
-            self.bridge.invoke.emit(
-                lambda ex=exc: QMessageBox.critical(
-                    self, "删除失败", f"服务器返回：\n{ex}"))
+        if not entry.is_dir:
+            try:
+                trash_id = self.engine.trash_backup(
+                    device, [entry.rel_path or entry.name])
+            except Exception as exc:
+                debug_log(f"回收站备份失败: {exc!r}")
+                QMessageBox.critical(
+                    self, "删除失败",
+                    f"“{entry.name}”备份到回收站失败，未删除："
+                    f"{compact_error(exc)}")
+                return
+            if not trash_id:
+                QMessageBox.critical(
+                    self, "删除失败",
+                    f"“{entry.name}”备份到回收站失败，未删除。")
+                return
+        self.engine.delete_remote_files(device, [entry])
 
     def _on_remote_operation(self, kind: str, device_id: str, target: str,
                              ok: bool, error: str):
         """Engine callback (v3 core, already on the UI thread):
-        delete / create_folder / expand / rename results."""
+        delete / create_folder / expand / rename / move results."""
         if ok:
             if kind == "delete":
                 self._notify(f"已删除：{target}")
@@ -2246,18 +2546,143 @@ class MainWindow(QMainWindow):
                 self._notify(f"已展开远程文件夹：{target}")
             elif kind == "rename":
                 self._notify(f"已重命名：{target}")
+            elif kind == "move":
+                self._notify(f"已移动：{target}")
             else:
                 self._notify(f"操作完成：{target}")
             if device_id == self.active_device_id and kind in (
-                    "delete", "create_folder", "rename"):
+                    "delete", "create_folder", "rename", "move"):
                 self.refresh_active_device()
             return
         # Failure: show the server's own error verbatim (e.g. a
         # non-empty folder refused by RMD) — never a generic message.
         title = {"delete": "删除失败", "create_folder": "创建文件夹失败",
                  "expand": "展开远程文件夹失败",
-                 "rename": "重命名失败"}.get(kind, "远程操作失败")
+                 "rename": "重命名失败",
+                 "move": "移动失败"}.get(kind, "远程操作失败")
         QMessageBox.critical(self, title, f"服务器返回：\n{error or target}")
+
+    # ------------------------------------------------------------------
+    # Remote search (v6 M6) — recursive, whole-tree, by file name.
+    # The search box filters the current folder while typing; with
+    # "搜全部子目录" checked, Enter searches the whole tree in a
+    # worker thread and shows the matches in a dialog (the folder
+    # listing underneath is left untouched).
+    # ------------------------------------------------------------------
+    def _on_remote_search_enter(self):
+        query = self.search_entry.text().strip()
+        if not query:
+            return
+        if not self.search_all_check.isChecked():
+            return  # plain in-folder filter, already applied live
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        conn = self.connections.get(device.id)
+        self.statusBar().showMessage(f"正在全目录搜索“{query}”……")
+        threading.Thread(target=self._search_remote_worker,
+                         args=(conn, query, device), daemon=True).start()
+
+    def _search_remote_worker(self, conn, query: str, device: Device):
+        try:
+            matches, truncated = conn.search_remote(query)
+        except Exception as exc:
+            debug_log(f"远程搜索失败: {exc!r}")
+            self.bridge.invoke.emit(
+                lambda ex=exc: self._notify(f"搜索失败：{compact_error(ex)}"))
+            return
+        self.bridge.invoke.emit(
+            lambda m=list(matches), t=bool(truncated), q=query, d=device:
+                self._show_search_results(m, t, q, d))
+
+    def _show_search_results(self, matches, truncated: bool, query: str,
+                             device: Device):
+        if self._closing:
+            return
+        self.statusBar().showMessage(
+            f"搜索“{query}”：找到 {len(matches)} 项"
+            + ("（结果可能不全）" if truncated else ""))
+        dlg = RemoteSearchDialog(
+            self, query, matches, truncated,
+            on_download=lambda entries: self._download_search_results(entries, device),
+            on_open_folder=lambda entry: self._open_search_result_folder(entry))
+        dlg.exec()
+
+    def _download_search_results(self, entries, device: Device):
+        if self._overall["active"] == 0:
+            self._reset_overall()
+        total = self.engine.enqueue_downloads(list(entries), device)
+        self._overall["task_count"] += total
+        self._notify(f"已加入 {total} 个下载任务")
+
+    def _open_search_result_folder(self, entry: RemoteFile):
+        rel = entry.rel_path or entry.name
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        target = f"{REMOTE_ROOT}{folder}/" if folder else REMOTE_ROOT
+        self._navigate_remote_dir(target)
+
+    # ------------------------------------------------------------------
+    # Trash (v6 M8) — files deleted from the phone were backed up
+    # locally first. The dialog lists the backups and restores or
+    # clears them.
+    # ------------------------------------------------------------------
+    def _open_trash_dialog(self):
+        try:
+            entries = list(self.engine.list_trash() or [])
+        except Exception as exc:
+            debug_log(f"读取回收站失败: {exc!r}")
+            QMessageBox.warning(self, "回收站不可用",
+                                f"读取回收站失败：{compact_error(exc)}")
+            return
+        dlg = TrashDialog(self, entries,
+                          on_restore=self._restore_trash_entry,
+                          on_delete=self._delete_trash_entry,
+                          on_clear_all=self._clear_trash)
+        self._trash_dialog = dlg
+        dlg.exec()
+        self._trash_dialog = None
+
+    def _refresh_trash_dialog(self):
+        dlg = getattr(self, "_trash_dialog", None)
+        if dlg is not None:
+            dlg.set_entries(self._trash_dialog_entries())
+
+    def _trash_dialog_entries(self):
+        try:
+            return list(self.engine.list_trash() or [])
+        except Exception as exc:
+            debug_log(f"读取回收站失败: {exc!r}")
+            return []
+
+    def _restore_trash_entry(self, trash_id: str):
+        try:
+            ok = bool(self.engine.restore_trash(trash_id))
+        except Exception as exc:
+            debug_log(f"还原回收站失败: {exc!r}")
+            QMessageBox.critical(self, "还原失败", f"服务器返回：\n{exc}")
+            return
+        if ok:
+            self._notify("已还原到手机")
+            self._refresh_trash_dialog()
+            self.refresh_active_device()
+        else:
+            QMessageBox.warning(self, "还原失败", "找不到这份备份，可能已被清理。")
+
+    def _delete_trash_entry(self, trash_id: str):
+        try:
+            self.engine.delete_trash(trash_id)
+        except Exception as exc:
+            debug_log(f"删除回收站备份失败: {exc!r}")
+        self._refresh_trash_dialog()
+
+    def _clear_trash(self):
+        for entry in self._trash_dialog_entries():
+            try:
+                self.engine.delete_trash(entry.get("trash_id"))
+            except Exception as exc:
+                debug_log(f"清空回收站失败: {exc!r}")
+        self._refresh_trash_dialog()
 
     # ------------------------------------------------------------------
     # Local queue
@@ -2321,51 +2746,77 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Queue persistence (v5 M2) — restore pending + paused tasks at
     # startup; the debounced _save_config_now() persists them.
+    #
+    # v6 U1: the rows are built from the ENGINE's restored tasks, not
+    # from fresh uuids. A row's id IS the task's local_file_id and its
+    # task_ids are the restored task ids, so "继续" resumes the real
+    # task, "移除" cancels it, and a finished task updates the row —
+    # the v5 orphan-row chain (restore → row appears → resume does
+    # nothing → restart resurrects it) is gone. Only entries the
+    # engine did not restore (e.g. a queue.json the loader rejected)
+    # fall back to the raw dict — and even then the row reuses
+    # raw["local_file_id"] / raw["task_id"], never a fresh uuid.
     # ------------------------------------------------------------------
     def _restore_queue_from_disk(self):
         """Call the engine's loader (contract), then rebuild the
-        visible queue rows from whatever it restored.
-
-        The engine restores its own task state; the rows come from
-        restored LocalFileItems if the engine exposes them, otherwise
-        from data_dir/queue.json in the contract shape (a list of
-        entries with local_path, size, remote_rel_path, transferred,
-        status/paused, mtime). Entries whose local file is gone are
-        shown as "待注意" with error "本地文件已不存在" — never a
-        crash, never silently dropped."""
-        loader = getattr(self.engine, "load_queue_from_disk", None)
+        visible queue rows from the restored engine tasks."""
         restored = missing = 0
-        raw_items: list = []
-        if callable(loader):
-            try:
-                result = loader()
-            except Exception as exc:
-                debug_log(f"队列恢复失败: {exc!r}")
-                self._notify(f"队列恢复失败：{exc}")
-                return
-            if isinstance(result, tuple) and len(result) == 2:
-                try:
-                    restored, missing = int(result[0]), int(result[1])
-                except (TypeError, ValueError):
-                    restored = missing = 0
-                raw_items = (
-                    getattr(self.engine, "restored_queue_items", None)
-                    or getattr(self.engine, "restored_items", None)
-                    or [])
-            elif isinstance(result, (list, tuple)):
-                raw_items = list(result)
-                restored = len(raw_items)
-        if not raw_items:
-            raw_items = self._read_queue_file()
-        if not raw_items and restored == 0 and missing == 0:
+        try:
+            result = self.engine.load_queue_from_disk()
+        except Exception as exc:
+            debug_log(f"队列恢复失败: {exc!r}")
+            self._notify(f"队列恢复失败：{exc}")
             return
-        existing = {normalise_path_key(item.path) for item in self.local_files}
+        if isinstance(result, tuple) and len(result) == 2:
+            try:
+                restored, missing = int(result[0]), int(result[1])
+            except (TypeError, ValueError):
+                restored = missing = 0
         added = 0
+        # 1) Rows from the engine's restored tasks (uploads only — a
+        # download task has no local queue row; it re-runs in the
+        # background and reports via the task callbacks).
+        tasks_by_file: Dict[str, list] = {}
+        for task in list(self.engine.tasks.values()):
+            if task.direction != "upload":
+                continue
+            key = task.local_file_id or f"path:{task.local_path}"
+            tasks_by_file.setdefault(key, []).append(task)
+        existing = {normalise_path_key(item.path) for item in self.local_files}
+        for key, tasks in tasks_by_file.items():
+            first = tasks[0]
+            if normalise_path_key(first.local_path) in existing:
+                continue
+            item = self._local_item_from_engine_tasks(tasks)
+            if item is None:
+                continue
+            existing.add(normalise_path_key(item.path))
+            self.local_files.append(item)
+            self._insert_queue_row(item)
+            added += 1
+        # 2) Dict fallback: entries the engine did not restore. The
+        # row still reuses the saved ids — never a fresh uuid.
+        raw_items = self._read_queue_file()
+        restored_ids = {t.task_id for t in self.engine.tasks.values()}
         for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("task_id") in restored_ids:
+                continue  # already covered by (1)
             item = self._local_item_from_restored(raw)
             if item is None:
                 continue
             if normalise_path_key(item.path) in existing:
+                # Same file restored for a second device: merge the
+                # task id into the existing row instead of dropping it.
+                target = next(
+                    (x for x in self.local_files
+                     if normalise_path_key(x.path)
+                     == normalise_path_key(item.path)), None)
+                if target is not None:
+                    for tid in item.task_ids:
+                        if tid not in target.task_ids:
+                            target.task_ids.append(tid)
                 continue
             existing.add(normalise_path_key(item.path))
             self.local_files.append(item)
@@ -2381,6 +2832,51 @@ class MainWindow(QMainWindow):
             self._notify(note, 6000)
         self._update_summary()
         self._update_empty_states()
+
+    def _local_item_from_engine_tasks(self, tasks) -> Optional[LocalFileItem]:
+        """One row for a group of restored engine tasks that share a
+        local file (one per device). The row id is the saved
+        local_file_id; task_ids are the real restored task ids."""
+        first = tasks[0]
+        local = Path(first.local_path)
+        item_id = first.local_file_id or uuid.uuid4().hex
+        if local.exists():
+            try:
+                size = int(first.size or local.stat().st_size)
+            except (TypeError, ValueError, OSError):
+                size = 0
+            if any(t.status == "已暂停" or t.paused for t in tasks):
+                status = "paused"
+            elif any(t.status == "attention" for t in tasks):
+                status = "attention"
+            else:
+                status = "pending"
+            item = LocalFileItem(id=item_id, path=first.local_path, size=size,
+                                 checked=False, status=status,
+                                 transferred=max(
+                                     (int(t.transferred or 0) for t in tasks),
+                                     default=0))
+        else:
+            # The engine already marked these tasks "attention" with
+            # error "本地文件已不存在" — mirror that on the row.
+            item = LocalFileItem(id=item_id, path=first.local_path,
+                                 size=int(first.size or 0),
+                                 checked=False, status="attention",
+                                 error="本地文件已不存在",
+                                 transferred=0)
+        item.task_ids = [t.task_id for t in tasks]
+        for task in tasks:
+            if task.error:
+                item.error = task.error
+                break
+        item.device_results = {t.device_id: t.status for t in tasks}
+        # task.remote_path is REMOTE_ROOT + rel — strip the root back
+        # off so the row shows the relative path (subfolders included).
+        rel = first.remote_path or ""
+        if rel.startswith(REMOTE_ROOT):
+            rel = rel[len(REMOTE_ROOT):].strip("/")
+        _set_rel(item, rel or local.name)
+        return item
 
     def _read_queue_file(self) -> list:
         """Read data_dir/queue.json in the v5 contract shape.
@@ -2403,7 +2899,9 @@ class MainWindow(QMainWindow):
 
     def _local_item_from_restored(self, raw) -> Optional[LocalFileItem]:
         """One queue.json entry (or a restored LocalFileItem) ->
-        a LocalFileItem row, or None when the entry is unusable."""
+        a LocalFileItem row, or None when the entry is unusable.
+        The row reuses the saved local_file_id / task_id — never a
+        fresh uuid (v6 U1)."""
         if isinstance(raw, LocalFileItem):
             return raw
         if not isinstance(raw, dict):
@@ -2413,6 +2911,9 @@ class MainWindow(QMainWindow):
             return None
         path = str(path)
         rel = raw.get("remote_rel_path") or raw.get("rel_path") or ""
+        item_id = str(raw.get("local_file_id") or raw.get("task_id")
+                      or uuid.uuid4().hex)
+        task_ids = [str(raw["task_id"])] if raw.get("task_id") else []
         transferred = 0
         try:
             transferred = max(0, int(raw.get("transferred", 0) or 0))
@@ -2438,7 +2939,7 @@ class MainWindow(QMainWindow):
                 pass
             status = "paused" if raw.get("paused") \
                 or raw.get("status") == "paused" else "pending"
-            item = LocalFileItem(id=uuid.uuid4().hex, path=path, size=size,
+            item = LocalFileItem(id=item_id, path=path, size=size,
                                  checked=False, status=status,
                                  transferred=transferred)
         else:
@@ -2447,10 +2948,11 @@ class MainWindow(QMainWindow):
                 size = int(raw.get("size") or 0)
             except (TypeError, ValueError):
                 size = 0
-            item = LocalFileItem(id=uuid.uuid4().hex, path=path, size=size,
+            item = LocalFileItem(id=item_id, path=path, size=size,
                                  checked=False, status="attention",
                                  error="本地文件已不存在",
                                  transferred=0)
+        item.task_ids = task_ids
         _set_rel(item, str(rel) if rel else local.name)
         return item
 
@@ -2520,9 +3022,18 @@ class MainWindow(QMainWindow):
                 status_item.setText(status_text)
             progress_item = self.queue_table.item(row, 4)
             if progress_item:
+                # v6 S6: live speed next to the percent while a task
+                # is running (speeds arrive via _on_task_progress).
+                speed_text = ""
+                for tid in item.task_ids:
+                    speed = self._task_speeds.get(tid)
+                    if speed:
+                        speed_text = f" · {format_speed(speed)}"
+                        break
                 if item.status == "uploading" and item.size > 0:
                     progress_item.setText(
-                        f"{format_percent(item.transferred, item.size):.0f}%")
+                        f"{format_percent(item.transferred, item.size):.0f}%"
+                        f"{speed_text}")
                 elif item.status == "paused":
                     # v4: keep the resume offset visible next to the
                     # "已暂停" status: "12.5 MB/100 MB".
@@ -2557,12 +3068,24 @@ class MainWindow(QMainWindow):
                     Qt.Checked if item.checked else Qt.Unchecked)
             self._paint_row_checked(self.queue_table, row, item.checked)
 
+    def _on_queue_filter_changed(self):
+        self._queue_filter_status = self.queue_status_combo.currentData()
+        self._apply_queue_filter()
+
     def _apply_queue_filter(self):
+        # v6 S5: name text + status filter combine; a hidden row is
+        # hidden by either.
         query = self.queue_search_entry.text().strip().lower()
+        wanted = self._queue_filter_status
         for row in range(self.queue_table.rowCount()):
             name_item = self.queue_table.item(row, 1)
             name = name_item.text().lower() if name_item else ""
-            self.queue_table.setRowHidden(row, bool(query and query not in name))
+            item = self._find_local(
+                name_item.data(Qt.UserRole)) if name_item else None
+            hidden = bool(query and query not in name)
+            if not hidden and wanted and item is not None:
+                hidden = item.status != wanted
+            self.queue_table.setRowHidden(row, hidden)
 
     def _on_queue_checked(self, item: QTableWidgetItem):
         if item.column() != 0:
@@ -2618,7 +3141,16 @@ class MainWindow(QMainWindow):
             show_error_details(self, "传输错误详情",
                                compact_error(Exception(item.error)), full)
         else:
-            self._open_in_explorer(Path(item.path).parent)
+            # v6 P2: double-clicking a row whose local file is gone
+            # used to open the folder silently (or fail silently) —
+            # say so instead.
+            path = Path(item.path)
+            if not path.exists():
+                QMessageBox.information(
+                    self, "文件不存在",
+                    f"本地文件已不存在：\n{item.path}\n\n请从队列中移除，或重新添加。")
+                return
+            self._open_in_explorer(path.parent)
 
     def _queue_context_menu(self, pos):
         item = self.queue_table.itemAt(pos)
@@ -2630,13 +3162,11 @@ class MainWindow(QMainWindow):
         item_id = name_item.data(Qt.UserRole)
         target = self._find_local(item_id)
         menu = QMenu(self)
-        # v4 pause / resume: only when the engine supports it, and
-        # only the action that makes sense for this item's tasks.
-        if target is not None and callable(
-                getattr(self.engine, "pause_task", None)) and callable(
-                getattr(self.engine, "resume_task", None)):
+        # v4 pause / resume: only the action that makes sense for
+        # this item's tasks.
+        if target is not None:
             tasks = self._item_engine_tasks(target)
-            if any(getattr(t, "paused", False) for t in tasks):
+            if any(t.paused for t in tasks):
                 menu.addAction("继续", lambda: self._resume_local_file(item_id))
             elif any(t.status in ("等待", "传输中", "重试中") for t in tasks):
                 menu.addAction("暂停", lambda: self._pause_local_file(item_id))
@@ -2644,12 +3174,83 @@ class MainWindow(QMainWindow):
         menu.addAction("打开文件位置",
                        lambda: self._open_in_explorer(
                            Path(next(x.path for x in self.local_files if x.id == item_id)).parent))
-        if target is not None and target.status == "done":
-            menu.addAction("重新发送", lambda: self.retry_specific_local_file(item_id))
-        else:
-            menu.addAction("重试失败项", lambda: self.retry_specific_local_file(item_id))
+        if target is not None:
+            # v6 P2: a row whose local file is gone has no retry —
+            # offer to re-add the file instead.
+            if target.status == "attention" \
+                    and target.error == "本地文件已不存在":
+                menu.addAction("重新添加文件…",
+                               lambda: self._readd_local_file(item_id))
+            elif target.status == "done":
+                menu.addAction("重新发送", lambda: self.retry_specific_local_file(item_id))
+            else:
+                menu.addAction("重试失败项", lambda: self.retry_specific_local_file(item_id))
+            # v6 M7: per-task conflict-policy override ("" = follow
+            # the global policy). Applied to this row's live tasks
+            # and remembered on the row for the next enqueue.
+            # (The field lives on TransferTask; the row keeps a copy
+            # as a plain attribute so a re-send can re-apply it.)
+            policy_menu = menu.addMenu("冲突策略")
+            current = getattr(target, "conflict_policy_override", "") or ""
+            for label, value in [("跟随全局", ""), ("重命名", "rename"),
+                                 ("覆盖", "overwrite"), ("跳过", "skip")]:
+                action = policy_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(current == value)
+                action.triggered.connect(
+                    lambda _checked=False, v=value:
+                        self._set_item_conflict_policy(item_id, v))
         menu.addAction("选择所有失败项", self.select_all_failed_local_files)
         menu.exec(self.queue_table.mapToGlobal(pos))
+
+    def _set_item_conflict_policy(self, item_id: str, policy: str):
+        """v6 M7: apply a per-task conflict policy override."""
+        item = self._find_local(item_id)
+        if not item:
+            return
+        # v6 M7: apply the override to this row's live tasks, and
+        # keep it on the row so the next Send re-applies it to the
+        # fresh tasks (see upload_from_queue).
+        ok = False
+        for tid in item.task_ids:
+            try:
+                ok = bool(self.engine.set_task_conflict_policy(tid, policy)) or ok
+            except Exception as exc:
+                debug_log(f"设置任务冲突策略失败: {exc!r}")
+        item.conflict_policy_override = policy
+        self._refresh_queue_row(item)
+        label = {"": "跟随全局", "rename": "重命名",
+                 "overwrite": "覆盖", "skip": "跳过"}.get(policy, policy)
+        self._notify(f"“{Path(item.path).name}”冲突策略：{label}")
+
+    def _readd_local_file(self, item_id: str):
+        """v6 P2: replace a missing local file by picking it again —
+        the row keeps its id (and its restored tasks, if any)."""
+        item = self._find_local(item_id)
+        if not item:
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "重新选择文件", self._last_dir, "所有文件 (*.*)")
+        if not files:
+            return
+        path = Path(files[0])
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            QMessageBox.warning(self, "无法读取文件", str(exc))
+            return
+        item.path = str(path)
+        item.size = size
+        item.status = "pending"
+        item.error = ""
+        item.transferred = 0
+        item.task_ids = []
+        item.device_results = {}
+        _set_rel(item, path.name)
+        self._refresh_queue_row(item)
+        self._update_summary()
+        self._notify(f"已重新添加：{path.name}")
+        self._queue_changed()
 
     # ------------------------------------------------------------------
     # Pause / resume (v4) — the engine keeps the same task object and
@@ -2669,14 +3270,10 @@ class MainWindow(QMainWindow):
         item = self._find_local(item_id)
         if not item:
             return
-        pauser = getattr(self.engine, "pause_task", None)
-        if not callable(pauser):
-            self._notify("当前核心暂不支持暂停")
-            return
         paused = 0
         for task in self._item_engine_tasks(item):
             try:
-                if pauser(task.task_id):
+                if self.engine.pause_task(task.task_id):
                     paused += 1
             except Exception as exc:
                 debug_log(f"暂停任务失败: {exc!r}")
@@ -2693,16 +3290,12 @@ class MainWindow(QMainWindow):
         item = self._find_local(item_id)
         if not item:
             return
-        resumer = getattr(self.engine, "resume_task", None)
-        if not callable(resumer):
-            self._notify("当前核心暂不支持继续")
-            return
         resumed = 0
         for task in self._item_engine_tasks(item):
-            if not getattr(task, "paused", False):
+            if not task.paused:
                 continue
             try:
-                if resumer(task.task_id):
+                if self.engine.resume_task(task.task_id):
                     resumed += 1
             except Exception as exc:
                 debug_log(f"继续任务失败: {exc!r}")
@@ -2713,32 +3306,23 @@ class MainWindow(QMainWindow):
             self._notify(f"已继续 {resumed} 个任务")
 
     def _pause_all_tasks(self):
-        pauser = getattr(self.engine, "pause_all", None)
-        if not callable(pauser):
-            self._notify("当前核心暂不支持暂停")
-            return
         try:
-            count = pauser()
+            count = self.engine.pause_all()
         except Exception as exc:
             debug_log(f"全部暂停失败: {exc!r}")
             return
         if not isinstance(count, int):
             count = 1 if count else 0
         for item in self.local_files:
-            if any(getattr(t, "paused", False)
-                   for t in self._item_engine_tasks(item)):
+            if any(t.paused for t in self._item_engine_tasks(item)):
                 item.status = "paused"
                 self._refresh_queue_row(item)
         self._update_summary()
         self._notify(f"已暂停 {count} 个任务" if count else "没有可暂停的任务")
 
     def _resume_all_tasks(self):
-        resumer = getattr(self.engine, "resume_all", None)
-        if not callable(resumer):
-            self._notify("当前核心暂不支持继续")
-            return
         try:
-            count = resumer()
+            count = self.engine.resume_all()
         except Exception as exc:
             debug_log(f"全部继续失败: {exc!r}")
             return
@@ -2777,19 +3361,13 @@ class MainWindow(QMainWindow):
             self._notify("没有勾选要移除的队列项")
             return
         uploading = [x for x in items if x.status == "uploading"]
-        removable = [x for x in items if x.status != "uploading"]
-        if QMessageBox.question(
-                self, "移除队列项",
-                f"确定移除已勾选的 {len(items)} 个队列项吗？") != QMessageBox.Yes:
-            return
+        # v6 P2: one confirm, not two — the single dialog names the
+        # uploading ones (removing them cancels their transfers).
+        text = f"确定移除已勾选的 {len(items)} 个队列项吗？"
         if uploading:
-            # Uploading items need their own, explicit confirm.
-            if QMessageBox.question(
-                    self, "正在上传",
-                    f"其中 {len(uploading)} 个正在上传，移除会取消当前传输。继续吗？") != QMessageBox.Yes:
-                items = removable  # keep the uploading ones, remove the rest
-            else:
-                items = uploading + removable
+            text += f"\n其中 {len(uploading)} 个正在上传，移除会取消当前传输。"
+        if QMessageBox.question(self, "移除队列项", text) != QMessageBox.Yes:
+            return
         for item in items:
             for task_id in item.task_ids:
                 self.engine.cancel_task(task_id)
@@ -2804,6 +3382,12 @@ class MainWindow(QMainWindow):
     def retry_specific_local_file(self, item_id: str):
         item = self._find_local(item_id)
         if not item or item.status not in ("failed", "canceled", "attention", "done"):
+            return
+        # v6 P2: a row whose local file is gone has no retry — the
+        # context menu offers "重新添加文件…" instead.
+        if item.status == "attention" \
+                and item.error == "本地文件已不存在":
+            self._notify("本地文件已不存在，请右键“重新添加文件…”")
             return
         if item.status == "attention":
             if QMessageBox.question(
@@ -2829,31 +3413,24 @@ class MainWindow(QMainWindow):
 
     def _retry_all_failed(self):
         """v5 M6: retry every failed task in one click."""
-        retry_all = getattr(self.engine, "retry_all_failed", None)
-        if callable(retry_all):
-            try:
-                count = retry_all()
-            except Exception as exc:
-                debug_log(f"全部重试失败: {exc!r}")
-                QMessageBox.warning(self, "全部重试失败", str(exc))
-                return
-            failed = [x for x in self.local_files if x.status == "failed"]
-            for item in failed:
-                item.status = "pending"; item.error = ""; item.checked = True
-                self._verified_items.discard(item.id)
-                self._refresh_queue_row(item)
-            self._update_summary()
-            self._queue_changed()
-            if isinstance(count, int):
-                self._notify(f"已重试 {count} 个失败任务" if count
-                             else "没有可重试的失败任务")
-            else:
-                self._notify("已重试失败任务")
+        try:
+            count = self.engine.retry_all_failed()
+        except Exception as exc:
+            debug_log(f"全部重试失败: {exc!r}")
+            QMessageBox.warning(self, "全部重试失败", str(exc))
             return
-        # Core v5 has not landed yet: fall back to the local retry,
-        # which re-queues failed items for the next Send.
-        self.retry_failed_local_files()
-        self._notify("已重试失败队列（核心方法未落地，走本地重试）")
+        failed = [x for x in self.local_files if x.status == "failed"]
+        for item in failed:
+            item.status = "pending"; item.error = ""; item.checked = True
+            self._verified_items.discard(item.id)
+            self._refresh_queue_row(item)
+        self._update_summary()
+        self._queue_changed()
+        if isinstance(count, int):
+            self._notify(f"已重试 {count} 个失败任务" if count
+                         else "没有可重试的失败任务")
+        else:
+            self._notify("已重试失败任务")
 
     def select_all_failed_local_files(self):
         for item in self.local_files:
@@ -2909,12 +3486,37 @@ class MainWindow(QMainWindow):
             self._reset_overall()
         total = self.engine.enqueue_uploads(items, devices)
         self._overall["task_count"] += total
+        # v6 M7: re-apply each row's remembered conflict override to
+        # the fresh tasks (enqueue_uploads builds new task objects).
         for item in items:
+            override = getattr(item, "conflict_policy_override", "") or ""
+            if override:
+                for tid in item.task_ids:
+                    try:
+                        self.engine.set_task_conflict_policy(tid, override)
+                    except Exception as exc:
+                        debug_log(f"应用任务冲突策略失败: {exc!r}")
             self._refresh_queue_row(item)
-        self._notify(f"已加入 {total} 个上传任务（每个任务仅提交一次）")
+        # v6 S7: pre-transfer estimate — how much is about to move.
+        total_bytes = sum(i.size for i in items) * len(devices)
+        self._notify(
+            f"已加入 {total} 个上传任务（每个任务仅提交一次），"
+            f"共 {format_size(total_bytes)}")
         self._update_summary()
 
     def _on_task_started(self, task: TransferTask):
+        # v6 P1-5: a transfer starting stops the thumbnail worker
+        # first — thumbnails and transfers share one FTP connection,
+        # and a thumbnail download racing a transfer corrupts both.
+        # The generation bump makes any late thumbnail UI update a
+        # no-op even if the worker is still winding down; the wait
+        # below is bounded (1 s) so the UI can never hang on it.
+        self._thumb_gen += 1
+        self._thumb_stop.set()
+        deadline = time.monotonic() + 1.0
+        while self._thumb_running > 0 and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
         self.transfer_label.setText(f"开始 {task.device_name} · {Path(task.local_path).name}")
         self.progress.setValue(0)
         if self._overall["started_at"] == 0.0:
@@ -2943,6 +3545,8 @@ class MainWindow(QMainWindow):
         total_bytes = int(total) if total else task.size
         percent = (transferred / total_bytes * 100.0) if total_bytes > 0 else 0.0
         self._task_bytes[task.task_id] = transferred
+        # v6 S6: remember the live speed for the queue row.
+        self._task_speeds[task.task_id] = float(speed or 0.0)
         self.progress.setValue(int(percent))
         name = Path(task.local_path).name
         direction = "⬆" if task.direction == "upload" else "⬇"
@@ -2959,18 +3563,19 @@ class MainWindow(QMainWindow):
                 item.transferred = transferred
                 # v4: a progress tick racing a pause must not flip the
                 # row back to "uploading" after the user paused it.
-                item.status = "paused" if getattr(task, "paused", False) \
-                    else "uploading"
+                item.status = "paused" if task.paused else "uploading"
                 self._refresh_queue_row(item)
 
     def _on_task_finished(self, task: TransferTask):
+        # v6 S6: the live speed is no longer needed once the task ends.
+        self._task_speeds.pop(task.task_id, None)
         # v4 pause: the engine emits finished for a paused task —
         # either it was paused between dequeue and start (never
         # started, no active count to drop) or its running transfer
         # was aborted for the pause (started, so drop one active).
         # Either way the task is still alive and resumable: no done
         # count, no history-style aggregation, no remote refresh.
-        if getattr(task, "paused", False) or task.status == "已暂停":
+        if task.paused or task.status == "已暂停":
             if task.task_id in self._running_task_ids:
                 self._running_task_ids.discard(task.task_id)
                 self._overall["active"] = max(0, self._overall["active"] - 1)
@@ -2986,10 +3591,10 @@ class MainWindow(QMainWindow):
         # Skipped (conflict policy "skip"): status is still "完成"
         # but task.skipped=True — show "已跳过", never as a failure
         # and never as an ordinary completion.
-        skipped = bool(getattr(task, "skipped", False))
+        skipped = bool(task.skipped)
         # v5 S1: a size-verified transfer is marked on the item and
         # in the status bar.
-        verified = bool(getattr(task, "verified", False))
+        verified = bool(task.verified)
         if verified and task.local_file_id:
             self._verified_items.add(task.local_file_id)
         status_text = "已跳过" if skipped else {
@@ -3033,7 +3638,8 @@ class MainWindow(QMainWindow):
                     elif any(s == "待确认" for s in statuses):
                         item.status = "attention"
                         item.error = "；".join(
-                            t.error for tid in item.task_ids
+                            f"{t.device_name}：{t.error}"
+                            for tid in item.task_ids
                             if (t := self.engine.tasks.get(tid)) and t.error)
                     elif statuses and all(s in ("失败", "已取消", "已跳过", "跳过")
                                           for s in statuses):
@@ -3042,11 +3648,18 @@ class MainWindow(QMainWindow):
                         else:
                             item.status = "failed"
                         item.error = "；".join(
-                            t.error for tid in item.task_ids
+                            f"{t.device_name}：{t.error}"
+                            for tid in item.task_ids
                             if (t := self.engine.tasks.get(tid)) and t.error)
                     else:
+                        # v6 P2: "部分设备传输失败" said nothing — name
+                        # each failed device and its error.
                         item.status = "failed"
-                        item.error = "部分设备传输失败"
+                        item.error = "；".join(
+                            f"{t.device_name}：{t.error or t.status}"
+                            for tid in item.task_ids
+                            if (t := self.engine.tasks.get(tid))
+                            and t.status in ("失败", "已取消")) or "部分设备传输失败"
                     item.checked = False
                 self._refresh_queue_row(item)
         self._update_summary()
@@ -3063,7 +3676,9 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("管理 IP 前缀套餐", self.manage_prefix_presets)
         menu.addAction("传输历史记录", lambda: self.show_history(None))
+        menu.addAction("回收站", self._open_trash_dialog)
         menu.addAction("运行性能设置", self.show_runtime_settings_dialog)
+        menu.addAction("清理过期临时文件", self._cleanup_remote_stale_temps)
         menu.addSeparator()
         menu.addAction("取消当前传输", self.engine.cancel_all)
         menu.addAction("清空传输队列", self.clear_queue)
@@ -3136,24 +3751,36 @@ class MainWindow(QMainWindow):
                 f"历史记录加载失败，无法显示：\n{exc}\n\n稍后可再试一次。")
             return
         dlg = HistoryDialog(self, title, records,
-                            on_clear=self.history_manager.clear_all)
+                            on_clear=self.history_manager.clear_all,
+                            on_open_folder=self._open_history_folder)
         dlg.exec()
+
+    def _open_history_folder(self, rec):
+        """v6 M10: open the folder a downloaded file landed in
+        (LOCAL_ROOT, where every download goes)."""
+        self._open_in_explorer(LOCAL_ROOT)
 
     # ------------------------------------------------------------------
     def closeEvent(self, event):
+        # A second close event (e.g. the test harness closing an
+        # already-closed window) must not re-run the shutdown path:
+        # saving after shutdown would persist an empty task list and
+        # wipe the queue that the first close just saved (v6 P1-1).
+        if self._closing:
+            event.accept()
+            return
         self._closing = True
         # v5 P1-1: stop a running LAN scan FIRST, and wait briefly
         # for its worker to finish — its final signal must not land
         # on a dialog destroyed with the main window.
         dlg = self._lan_scan_dialog
-        if dlg is not None and not getattr(dlg, "_done", True):
+        if dlg is not None and not dlg._done:
             try:
                 dlg.stop_scan()
             except Exception:
                 pass
             deadline = time.monotonic() + 2.0
-            while not getattr(dlg, "_done", True) \
-                    and time.monotonic() < deadline:
+            while not dlg._done and time.monotonic() < deadline:
                 QApplication.processEvents()
                 time.sleep(0.05)
         self._thumb_stop.set()
@@ -3167,8 +3794,20 @@ class MainWindow(QMainWindow):
             self._settings.setValue("windowState", self.saveState())
         except Exception as exc:
             debug_log(f"保存窗口状态失败: {exc!r}")
-        self.engine.shutdown()
+        # v6 P2: save column widths explicitly on close (the debounced
+        # timer may not have fired yet).
+        self._save_column_widths()
+        # v6 P1-1: SAVE before shutdown — the old order (shutdown
+        # first, then save) dropped in-flight tasks: shutdown prunes
+        # the engine's task list, so the save that ran after it saw
+        # nothing left to persist. Tk already saves first.
         self._save_config_now()
+        self.engine.shutdown()
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         try:
             shutil.rmtree(self._icon_probe_dir, ignore_errors=True)
         except Exception:

@@ -63,7 +63,7 @@ from .models import (
 )
 from .utils import (
     TEMP_SUFFIX, is_transient_transfer_error, normalise_remote_rel_path,
-    parse_remote_time, unique_local_path,
+    parse_remote_time, parse_remote_time_candidates, unique_local_path,
 )
 
 # Serialises the check-then-rename of a download's final local name
@@ -100,7 +100,18 @@ class TokenBucket:
             self.capacity = self.rate
             self._tokens = min(self._tokens, self.capacity)
 
-    def wait(self, nbytes: int) -> None:
+    def wait(self, nbytes: int, cancel_event=None) -> None:
+        """Block until ``nbytes`` may flow.
+
+        v6 P1-1: the old code slept the whole deficit in one
+        ``time.sleep`` — at 10 KB/s a 1 MB chunk slept ~100 s and no
+        cancel / pause / shutdown could interrupt it. The sleep is
+        now sliced into ≤50 ms pieces; each slice checks
+        ``cancel_event`` and raises TransferCancelled when it is set.
+        Callers pass the task's cancel event; without one the wait
+        still slices (so a stuck bucket never blocks forever on a
+        single huge sleep) but cannot be interrupted.
+        """
         if nbytes <= 0:
             return
         with self._lock:
@@ -115,7 +126,38 @@ class TokenBucket:
             deficit = nbytes - self._tokens
             self._tokens = 0
             sleep_s = deficit / self.rate
-        time.sleep(sleep_s)
+        deadline = time.monotonic() + sleep_s
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TransferCancelled("用户取消")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.05, remaining))
+
+
+def _throttled_blocksize(limiter: Optional[TokenBucket]) -> int:
+    """v6 P1-1: with a speed limit, one callback chunk should cost at
+    most ~1 s of transfer — otherwise a single limiter.wait() sleeps
+    for minutes even though it is interruptible now. Without a limit
+    the full 1 MB block is used, as before."""
+    if limiter is None:
+        return BUFFER_SIZE
+    return max(8192, min(BUFFER_SIZE, int(limiter.rate)))
+
+
+def _is_not_supported_error(exc: BaseException) -> bool:
+    """True when an FTP error means "this command is not supported"
+    (500/501/502/504), as opposed to "understood, but failed"."""
+    text = str(exc)
+    return bool(re.search(r"(?:^|[\s(])(?:500|501|502|504)(?![0-9])", text))
+
+
+def _is_not_found_error(exc: BaseException) -> bool:
+    """True when an FTP error means "no such file" (550) — the command
+    itself was understood, only the probe target does not exist."""
+    text = str(exc)
+    return bool(re.search(r"(?:^|[\s(])550(?![0-9])", text))
 
 
 class FTPConnection:
@@ -149,6 +191,81 @@ class FTPConnection:
         # v5 M10: optional shared TokenBucket (set by the engine via
         # set_speed_limit, or passed per call). None = unlimited.
         self.rate_limiter: Optional[TokenBucket] = None
+        # v6 M3: server capability cache — True / False once probed,
+        # None while unknown. probe_capabilities() fills it after
+        # connect(); _remote_size / _remote_mtime / list_files consult
+        # it so a command the server does not support is never issued
+        # twice. Unknown (None) always means "try it, find out".
+        self.capabilities: dict = {
+            "size": None, "mdtm": None, "mlsd": None, "rest": None,
+        }
+
+    def probe_capabilities(self) -> dict:
+        """Probe SIZE / MDTM / MLSD / REST support once, cache it.
+
+        FEAT is tried first (one round trip): a feature listed there
+        is supported. When FEAT fails or is silent, SIZE and MDTM are
+        probed individually against a name that does not exist — a
+        "550 not found" proves the command is UNDERSTOOD (only
+        500/501/502/504 mean "not supported"). MLSD is probed by
+        pulling one entry. REST cannot be probed without a transfer,
+        so it stays None unless FEAT lists "REST STREAM". Never
+        raises: any failure just leaves the entry unknown.
+        """
+        if self.ftp is None:
+            return dict(self.capabilities)
+        feats = set()
+        try:
+            reply = self.ftp.sendcmd("FEAT")
+            for line in str(reply or "").splitlines():
+                feats.add(line.strip().upper())
+        except Exception:
+            feats = set()
+        # v6 M3: only trust FEAT when the reply really is one (211…).
+        # Some servers answer any unknown command with a SYST-style
+        # "215 …" line — treating that as a feature list would mark
+        # every command unsupported. When FEAT is absent or junk,
+        # fall through to the individual probes below.
+        if feats and any(f.startswith("211") for f in feats):
+            self.capabilities["size"] = "SIZE" in feats
+            self.capabilities["mdtm"] = "MDTM" in feats
+            self.capabilities["mlsd"] = "MLSD" in feats
+            self.capabilities["rest"] = ("REST STREAM" in feats
+                                         or "REST" in feats)
+            return dict(self.capabilities)
+        if self.capabilities.get("size") is None:
+            self.capabilities["size"] = self._probe_command_known(
+                lambda: self.ftp.size("__winftpx_probe__"))
+        if self.capabilities.get("mdtm") is None:
+            self.capabilities["mdtm"] = self._probe_command_known(
+                lambda: self.ftp.sendcmd("MDTM __winftpx_probe__"))
+        if self.capabilities.get("mlsd") is None:
+            try:
+                next(iter(self.ftp.mlsd()))
+                self.capabilities["mlsd"] = True
+            except StopIteration:
+                self.capabilities["mlsd"] = True  # empty dir, MLSD works
+            except Exception as exc:
+                if _is_not_supported_error(exc):
+                    self.capabilities["mlsd"] = False
+                # Any other error (e.g. empty root listing quirk)
+                # leaves it unknown — list_files will find out.
+        return dict(self.capabilities)
+
+    @staticmethod
+    def _probe_command_known(action) -> Optional[bool]:
+        """True when the server understands the command (even if the
+        probe target does not exist), False when it answers
+        500/501/502/504, None when the answer cannot be classified."""
+        try:
+            action()
+            return True
+        except Exception as exc:
+            if _is_not_supported_error(exc):
+                return False
+            if _is_not_found_error(exc):
+                return True
+            return None
 
     @property
     def connected(self) -> bool:
@@ -236,12 +353,27 @@ class FTPConnection:
                     pass
                 self.ftp = ftp
                 self._abort_requested = False
+                # v6 M3: a fresh connection means fresh capabilities.
+                self.capabilities = {k: None for k in self.capabilities}
                 self.server_banner = getattr(ftp, "welcome", "") or ""
                 try:
                     self.system_name = ftp.sendcmd("SYST")
                 except Exception:
                     self.system_name = ""
-                self.ensure_remote_root()
+                # v6 P2-5: a phone that cannot create REMOTE_ROOT
+                # (different path, read-only server) must not make
+                # the whole device unconnectable — log it and defer
+                # directory creation to the first real transfer /
+                # listing, which will surface a clear error then.
+                try:
+                    self.ensure_remote_root()
+                except Exception as root_exc:
+                    debug_log(f"远程根目录创建失败，连接继续（稍后重试）: {root_exc!r}")
+                # v6 M3: probe server capabilities once per connection.
+                try:
+                    self.probe_capabilities()
+                except Exception as exc:
+                    debug_log(f"能力探测失败（按未知处理）: {exc!r}")
                 self.last_error = ""
                 self._touch()
                 # v5 M9: remember when this device was last seen
@@ -325,6 +457,20 @@ class FTPConnection:
             self._touch()
         return absolute
 
+    @staticmethod
+    def temp_name_for(device_id: str, final_rel: str, local_path,
+                      task_id: str = "") -> str:
+        """Deterministic temp name for an upload (v5 §2.1 key: the
+        temp is keyed by device + remote + local + task so two
+        concurrent uploads of the same file never share one). The
+        engine uses it to clean up a task's server temp (v6 M1)
+        without re-running an upload."""
+        key_src = (f"{device_id}|{final_rel}|{local_path}|{task_id}"
+                   if task_id else f"{device_id}|{final_rel}|{local_path}")
+        temp_key = uuid.uuid5(uuid.NAMESPACE_URL, key_src).hex[:8]
+        stem = final_rel.rsplit("/", 1)[-1]
+        return f"{stem}.{temp_key}{TEMP_SUFFIX}"
+
     def rename(self, remote_old: str, remote_new: str) -> None:
         """Rename a remote file or directory (RNFR then RNTO, v4).
 
@@ -346,6 +492,90 @@ class FTPConnection:
             self.ftp.rename(old_rel, new_rel)
             self._touch()
             debug_log(f"已重命名远程: {old_rel} -> {new_rel}")
+
+    def move_remote(self, remote_old: str, remote_new: str) -> None:
+        """Move a remote file or directory to another folder (v6 M5).
+
+        RNFR/RNTO across directories — the new path may be in a
+        different folder; the parent directory is created first.
+        Both paths are '/'-separated, relative to REMOTE_ROOT or
+        absolute under it. Moving the remote root is refused.
+        """
+        old_rel = normalise_remote_rel_path(remote_old, REMOTE_ROOT)
+        new_rel = normalise_remote_rel_path(remote_new, REMOTE_ROOT)
+        if not old_rel or not new_rel:
+            raise ValueError("移动路径无效（不能是远程根目录）")
+        if old_rel == new_rel:
+            return
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输，无法移动")
+        with self.lock:
+            self.ensure_connected()
+            assert self.ftp is not None
+            parent = new_rel.rsplit("/", 1)[0] if "/" in new_rel else ""
+            if parent:
+                self.ensure_remote_dir(parent)
+            self.ftp.cwd(REMOTE_ROOT)
+            self.ftp.rename(old_rel, new_rel)
+            self._touch()
+            debug_log(f"已移动远程: {old_rel} -> {new_rel}")
+
+    def search_remote(self, query: str,
+                      root: str = REMOTE_ROOT) -> Tuple[List[RemoteFile], bool]:
+        """v6 M6: search the whole remote tree by file name.
+
+        Walks with list_recursive() and matches the query as a
+        case-insensitive substring of the file NAME (not the path).
+        Returns (matches, truncated) — truncated is True when
+        list_recursive() stopped early, so the UI can warn that the
+        results may be incomplete.
+        """
+        needle = str(query or "").strip().lower()
+        if not needle:
+            return ([], False)
+        files = self.list_recursive(root)
+        matches = [f for f in files if needle in f.name.lower()]
+        return matches, self.list_truncated
+
+    def free_space(self) -> Optional[int]:
+        """v6 S1: phone free space in bytes, or None when unknown.
+
+        Best-effort only: tries "SITE DF" then "STAT" and parses a
+        "<number> <unit> free/available" fragment. Most phone FTP
+        servers answer neither — None is the honest answer then, and
+        the UI shows "未知". Never invents a number.
+        """
+        if self.ftp is None:
+            return None
+        for cmd in ("SITE DF", "STAT"):
+            try:
+                reply = self.ftp.sendcmd(cmd)
+            except Exception:
+                continue
+            free = _parse_free_space(str(reply or ""))
+            if free is not None:
+                return free
+        return None
+
+    def delete_temp_file(self, name: str,
+                         remote_dir: str = REMOTE_ROOT) -> None:
+        """Delete one server temp file (v6 M1: stale-temp expiry,
+        per-task cleanup). ``name`` is the bare temp file name inside
+        ``remote_dir``. A temp that is already gone is not an error;
+        any other failure propagates so the caller can log it."""
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输，无法删除临时文件")
+        with self.lock:
+            self.ensure_connected()
+            assert self.ftp is not None
+            self.ftp.cwd(remote_dir)
+            try:
+                self.ftp.delete(name)
+            except Exception as exc:
+                if _is_not_found_error(exc):
+                    return
+                raise
+            self._touch()
 
     def delete_remote(self, remote_path: str, is_dir: bool = False) -> None:
         """Delete a remote file (DELE) or an empty directory (RMD).
@@ -391,28 +621,33 @@ class FTPConnection:
             # MLSD: collect into a scratch list first; if it raises
             # mid-iteration the partial results are discarded (#9)
             # instead of being duplicated by the LIST fallback.
-            try:
-                mlsd_files: List[RemoteFile] = []
-                for name, facts in self.ftp.mlsd():
-                    if name in (".", ".."):
-                        continue
-                    typ = facts.get("type", "file")
-                    if typ in ("cdir", "pdir"):
-                        continue
-                    try:
-                        size = int(facts.get("size", "0") or 0)
-                    except ValueError:
-                        size = 0
-                    rel_path = f"{rel_dir}/{name}" if rel_dir else name
-                    mlsd_files.append(RemoteFile(
-                        name=name, size=size, modified=facts.get("modify", ""),
-                        is_dir=(typ == "dir"), rel_path=rel_path))
-                self._touch()
-                return sorted(mlsd_files,
-                              key=lambda x: (not x.is_dir, x.name.lower()))
-            except Exception as e:
-                errors.append(f"MLSD: {e}")
-                debug_log(f"MLSD 失败: {e}，回退到 LIST 解析")
+            # v6 M3: when the capability cache already knows MLSD is
+            # unsupported, skip it and go straight to LIST.
+            if self.capabilities.get("mlsd") is not False:
+                try:
+                    mlsd_files: List[RemoteFile] = []
+                    for name, facts in self.ftp.mlsd():
+                        if name in (".", ".."):
+                            continue
+                        typ = facts.get("type", "file")
+                        if typ in ("cdir", "pdir"):
+                            continue
+                        try:
+                            size = int(facts.get("size", "0") or 0)
+                        except ValueError:
+                            size = 0
+                        rel_path = f"{rel_dir}/{name}" if rel_dir else name
+                        mlsd_files.append(RemoteFile(
+                            name=name, size=size, modified=facts.get("modify", ""),
+                            is_dir=(typ == "dir"), rel_path=rel_path))
+                    self._touch()
+                    return sorted(mlsd_files,
+                                  key=lambda x: (not x.is_dir, x.name.lower()))
+                except Exception as e:
+                    errors.append(f"MLSD: {e}")
+                    debug_log(f"MLSD 失败: {e}，回退到 LIST 解析")
+            else:
+                errors.append("MLSD: 已知不支持（能力缓存）")
             files: List[RemoteFile] = []
             try:
                 lines: List[str] = []
@@ -513,7 +748,14 @@ class FTPConnection:
         v5 audit §2.7: the SIZE probe must not change cwd (the old
         code did ``cwd(REMOTE_ROOT)`` first, so a caller uploading
         into a subdirectory would then STOR its temp into the root).
-        SIZE takes a path, so no cwd is needed at all.
+
+        v6 P0-1: the old code then probed the RELATIVE path — but
+        SIZE resolves relative to the CURRENT cwd, and callers
+        (unique_remote_name) run with cwd already inside the target
+        subdirectory, so "照片/a.txt" was probed as
+        "照片/照片/a.txt" and always reported "not there". The probe
+        now uses the ABSOLUTE path (REMOTE_ROOT + rel), which is
+        correct regardless of cwd.
         """
         if names is not None:
             return name in names
@@ -525,11 +767,24 @@ class FTPConnection:
         with self.lock:
             self.ensure_connected()
             assert self.ftp is not None
-            try:
-                self.ftp.size(rel)
+            # v6 M3: go through _remote_size (absolute probe, honours
+            # the capability cache) instead of issuing SIZE directly —
+            # a known-unsupported SIZE must not be re-sent on every
+            # existence check.
+            if self._remote_size(REMOTE_ROOT + rel) is not None:
                 return True
-            except Exception:
-                return False
+            if self.capabilities.get("size") is False:
+                # SIZE is unsupported, so None means "unknown", not
+                # "absent" — fall back to the parent listing.
+                parent_rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                parent_dir = REMOTE_ROOT + (parent_rel + "/"
+                                            if parent_rel else "")
+                try:
+                    return (rel.rsplit("/", 1)[-1]
+                            in self._remote_names(parent_dir))
+                except Exception:
+                    return False
+            return False
 
     def unique_remote_name(self, filename: str, names: Optional[set] = None,
                            remote_dir: str = REMOTE_ROOT) -> str:
@@ -566,7 +821,16 @@ class FTPConnection:
                 raise IOError(f"无法为 {filename} 生成唯一名称")
 
     # -- upload / download ----------------------------------------------
+    def remote_size(self, name: str) -> Optional[int]:
+        # v6 integration fix: trash_backup calls the public name;
+        # _remote_size is the cached implementation.
+        return self._remote_size(name)
+
     def _remote_size(self, name: str) -> Optional[int]:
+        # v6 M3: when the capability cache already knows SIZE is
+        # unsupported, do not issue the command again.
+        if self.capabilities.get("size") is False:
+            return None
         assert self.ftp is not None
         try:
             size = self.ftp.size(name)
@@ -577,6 +841,9 @@ class FTPConnection:
     def _remote_mtime(self, name: str) -> Optional[float]:
         """MDTM probe for one remote file, epoch seconds or None when
         the server does not support it. Best-effort only."""
+        # v6 M3: known-unsupported MDTM is never re-issued.
+        if self.capabilities.get("mdtm") is False:
+            return None
         assert self.ftp is not None
         try:
             reply = self.ftp.sendcmd(f"MDTM {name}")
@@ -586,6 +853,28 @@ class FTPConnection:
             return parse_remote_time(match.group(1))
         except Exception:
             return None
+
+    def _remote_mtime_candidates(self, name: str) -> List[float]:
+        """All plausible readings of a remote file's MDTM timestamp
+        (v6 P2-1: UTC and local — servers disagree about which one
+        they send). Empty when MDTM is unavailable."""
+        if self.capabilities.get("mdtm") is False:
+            return []
+        assert self.ftp is not None
+        try:
+            reply = self.ftp.sendcmd(f"MDTM {name}")
+            match = re.search(r"(\d{14})", str(reply or ""))
+            if not match:
+                return []
+            return parse_remote_time_candidates(match.group(1))
+        except Exception:
+            return []
+
+    def remote_mtime(self, name: str) -> Optional[float]:
+        """Public wrapper for _remote_mtime (engine use: M2 resume
+        guard, M1 stale-temp cleanup). ``name`` is relative to
+        REMOTE_ROOT; the caller must have connected already."""
+        return self._remote_mtime(name)
 
     def _compare_remote(self, filename: str, local_size: int,
                         local_mtime: float,
@@ -613,13 +902,17 @@ class FTPConnection:
         # are second-accurate (2 s), LIST "YYYY-MM-DD HH:MM" is
         # minute-accurate (120 s). A loose tolerance on a precise
         # clock would skip a file the user changed minutes ago.
-        remote_mtime = self._remote_mtime(filename)
+        # v6 P2-1: a remote timestamp may be UTC or local time (phone
+        # servers disagree) — try every reading; any one within
+        # tolerance means "same".
+        candidates = self._remote_mtime_candidates(filename)
         tolerance = _MTIME_TOLERANCE_PRECISE_SECONDS
-        if remote_mtime is None:
+        if not candidates:
             try:
                 for entry in self.list_files(target_dir):
                     if entry.name == filename:
-                        remote_mtime = parse_remote_time(entry.modified)
+                        candidates = parse_remote_time_candidates(
+                            entry.modified)
                         if (entry.modified
                                 and re.fullmatch(r"\d{14}",
                                                  entry.modified.strip())):
@@ -628,11 +921,11 @@ class FTPConnection:
                             tolerance = _MTIME_TOLERANCE_SECONDS
                         break
             except Exception:
-                remote_mtime = None
-        if remote_mtime is None or not local_mtime:
+                candidates = []
+        if not candidates or not local_mtime:
             # Size match is the best evidence available.
             return "identical"
-        if abs(remote_mtime - local_mtime) <= tolerance:
+        if any(abs(c - local_mtime) <= tolerance for c in candidates):
             return "identical"
         return "different"
 
@@ -641,10 +934,11 @@ class FTPConnection:
                       target_dir: str = REMOTE_ROOT) -> str:
         """v5 M8: decide what the 'skip' policy does for this file.
 
-        "skip" (remote content is identical, or it exists and its
-        content cannot be judged — the conservative choice against
-        duplicates), "changed" (it exists but differs — the caller
-        uploads it under the rename policy instead of silently
+        "skip" (remote content is identical), "skip_unverified" (it
+        exists but its content could not be judged at all — v6 P2-2:
+        still skipped, but the caller must NOT call it "未改动" or
+        mark it verified), "changed" (it exists but differs — the
+        caller uploads it under the rename policy instead of silently
         dropping the new version), "absent" (nothing there, or
         nothing could be confirmed — upload normally).
         """
@@ -654,8 +948,10 @@ class FTPConnection:
             local_mtime = 0.0
         verdict = self._compare_remote(filename, local_size, local_mtime,
                                        target_dir)
-        if verdict in ("identical", "exists_unverified"):
+        if verdict == "identical":
             return "skip"
+        if verdict == "exists_unverified":
+            return "skip_unverified"
         if verdict == "different":
             return "changed"
         return "absent"
@@ -801,7 +1097,8 @@ class FTPConnection:
                conflict_policy: str = "rename", resume_from: int = 0,
                is_paused=None, task_id: str = "",
                rate_limiter: Optional[TokenBucket] = None,
-               force_restart: bool = False) -> str:
+               force_restart: bool = False,
+               local_mtime: float = 0.0) -> str:
         """Upload once via a temp file + rename. Returns the final remote
         name as a '/'-separated path relative to REMOTE_ROOT (str).
 
@@ -873,6 +1170,12 @@ class FTPConnection:
                         raise TransferSkipped(
                             f"远程已有相同文件，已跳过：{rel}", final_name=rel,
                             unchanged=True)
+                    if verdict == "skip_unverified":
+                        # v6 P2-2: still skipped (conservative), but
+                        # the content was never compared — unverified.
+                        raise TransferSkipped(
+                            f"远程已有同名文件，但无法核对内容，已跳过：{rel}",
+                            final_name=rel, unverified=True)
                     if verdict == "changed":
                         debug_log(f"跳过策略：远程文件内容已变，改按重命名上传: {rel}")
                         policy = "rename"
@@ -889,11 +1192,8 @@ class FTPConnection:
                 # concurrent uploads of the same file (same device,
                 # remote, local) never share one temp. Direct callers
                 # without a task id keep the v4 key.
-                key_src = (f"{self.device.id}|{final_rel}|{local_path}|{task_id}"
-                           if task_id else
-                           f"{self.device.id}|{final_rel}|{local_path}")
-                temp_key = uuid.uuid5(uuid.NAMESPACE_URL, key_src).hex[:8]
-                temp_name = f"{final_name}.{temp_key}{TEMP_SUFFIX}"
+                temp_name = self.temp_name_for(self.device.id, final_rel,
+                                               local_path, task_id)
                 if force_restart:
                     # v5 §2.1: the local file changed since enqueue —
                     # the server temp holds stale bytes; drop it.
@@ -902,13 +1202,34 @@ class FTPConnection:
                     resume_from = 0
                 old_timeout = self.ftp.timeout
                 ftp_snapshot = self.ftp
+                # v6 P0-2 (defence in depth, engine-level guard is in
+                # transfer.py): a resume offset is only trustworthy
+                # while the local file is the same file the temp was
+                # written from. If the live mtime differs from the
+                # enqueue-time mtime the engine passes in, the temp
+                # holds stale bytes — drop it and start from zero.
+                # (Without this, a same-size edit between attempts
+                # would be "committed" from the old temp, since the
+                # STOR is skipped entirely when resume_offset >= size.)
+                if resume_from and resume_from > 0 and local_mtime:
+                    try:
+                        live_mtime = local_path.stat().st_mtime
+                    except OSError:
+                        live_mtime = 0.0
+                    if live_mtime and abs(live_mtime - local_mtime) > 0.001:
+                        debug_log("上传续传：本地文件在排队后被改过，"
+                                  "丢弃临时文件后从零重传")
+                        self._delete_temp_unconditional(temp_name, target_dir)
+                        resume_from = 0
                 # v4 resume: append only when the server temp exists
                 # with exactly the expected size.
                 resume_offset = 0
                 if resume_from and resume_from > 0:
                     temp_size = self._remote_size(temp_name)
                     if temp_size is None:
-                        debug_log(f"上传续传：临时文件已不在服务器，从零开始: {temp_name}")
+                        debug_log("上传续传：临时文件大小读不到"
+                                  "（不存在或 SIZE 不支持），从零开始: "
+                                  f"{temp_name}")
                     elif temp_size == resume_from:
                         resume_offset = resume_from
                         debug_log(f"上传续传：从 {resume_offset} 字节继续: {temp_name}")
@@ -942,11 +1263,12 @@ class FTPConnection:
                         if cancel_event and cancel_event.is_set():
                             raise TransferCancelled("用户取消")
                         if limiter is not None:
-                            limiter.wait(len(data))
+                            limiter.wait(len(data), cancel_event)
                         sent += len(data)
                         progress_callback(sent, size)
                     ftp_snapshot.storbinary(f"STOR {temp_name}", fp,
-                                            blocksize=BUFFER_SIZE, callback=callback,
+                                            blocksize=_throttled_blocksize(limiter),
+                                            callback=callback,
                                             rest=sent or None)
 
             def _paused_now() -> bool:
@@ -1150,7 +1472,8 @@ class FTPConnection:
     def download(self, remote_name: str, local_path: Path, progress_callback,
                  remote_size: int = 0, cancel_event=None,
                  resume_from: int = 0, is_paused=None,
-                 rate_limiter: Optional[TokenBucket] = None) -> Path:
+                 rate_limiter: Optional[TokenBucket] = None,
+                 expected_remote_mtime: Optional[float] = None) -> Path:
         """Download with resume from the temp file.
 
         ``resume_from`` is the offset the caller (engine) believes
@@ -1171,6 +1494,17 @@ class FTPConnection:
         from zero instead of leaving a dirty temp for the next run.
         ``self.last_download_verified`` is True only when the remote
         size was known and matched.
+
+        v6 M2: ``expected_remote_mtime`` is the remote file's mtime
+        captured on the first attempt (the engine passes it). Before
+        resuming onto an existing temp, the live remote mtime is
+        probed (MDTM first, then the listing timestamp); when it
+        differs beyond tolerance — or cannot be read at all — the
+        temp is deleted and the download restarts from zero, so a
+        same-size file swapped in between attempts can never be
+        spliced onto the old prefix. When no expected mtime was
+        supplied (legacy callers), the size-only resume of v5 is
+        kept.
         """
         rel = normalise_remote_rel_path(remote_name, REMOTE_ROOT)
         if not rel:
@@ -1238,6 +1572,41 @@ class FTPConnection:
                                   "删除临时文件后从零下载")
                         temp_path.unlink(missing_ok=True)
                         resume_from = 0
+                # v6 M2: resume guard — the remote file must still be
+                # the same file the temp was written from. Compare
+                # the live remote mtime against the expected one
+                # (MDTM first, listing timestamp as fallback); any
+                # mismatch — or no timestamp at all — restarts from
+                # zero instead of splicing new bytes onto an old
+                # prefix. Only applies when the caller supplied an
+                # expected mtime.
+                if temp_size_now > 0 and expected_remote_mtime:
+                    live = self._remote_mtime_candidates(rel)
+                    tolerance = _MTIME_TOLERANCE_PRECISE_SECONDS
+                    if not live:
+                        parent_rel = (rel.rsplit("/", 1)[0]
+                                      if "/" in rel else "")
+                        parent_dir = REMOTE_ROOT + (parent_rel + "/"
+                                                    if parent_rel else "")
+                        try:
+                            for entry in self.list_files(parent_dir):
+                                if entry.name == rel.rsplit("/", 1)[-1]:
+                                    live = parse_remote_time_candidates(
+                                        entry.modified)
+                                    if not (entry.modified and re.fullmatch(
+                                            r"\d{14}",
+                                            entry.modified.strip())):
+                                        tolerance = _MTIME_TOLERANCE_SECONDS
+                                    break
+                        except Exception:
+                            live = []
+                    if (not live or not any(
+                            abs(c - expected_remote_mtime) <= tolerance
+                            for c in live)):
+                        debug_log("下载续传：远端文件已被替换或时间戳不可读，"
+                                  "删除临时文件后从零下载")
+                        temp_path.unlink(missing_ok=True)
+                        resume_from = 0
             received = 0
             for attempt in (1, 2):
                 resume_from = temp_path.stat().st_size if temp_path.exists() else 0
@@ -1260,12 +1629,13 @@ class FTPConnection:
                                 if cancel_event and cancel_event.is_set():
                                     raise TransferCancelled("用户取消")
                                 if limiter is not None:
-                                    limiter.wait(len(data))
+                                    limiter.wait(len(data), cancel_event)
                                 fp.write(data)
                                 received += len(data)
                                 progress_callback(received, remote_size)
                             ftp_snapshot.retrbinary(
-                                f"RETR {rel}", callback, blocksize=BUFFER_SIZE,
+                                f"RETR {rel}", callback,
+                                blocksize=_throttled_blocksize(limiter),
                                 rest=resume_from or None)
                             fp.flush()
                             os.fsync(fp.fileno())
@@ -1364,17 +1734,47 @@ class FTPConnection:
 
 
 # -- helpers ------------------------------------------------------------
+def _parse_free_space(reply: str) -> Optional[int]:
+    """Parse "<number> <unit> free|available" from a STAT / SITE DF
+    reply. Units B/KB/MB/GB/TB (1024-based); a bare number is bytes.
+    Returns None when nothing parseable is found."""
+    match = re.search(
+        r"(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB|TB|K|M|G)?\s*(?:bytes?)?\s*"
+        r"(?:free|available)",
+        reply, re.IGNORECASE)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    unit = (match.group(2) or "B").upper()
+    factor = {"B": 1, "K": 1024, "KB": 1024, "M": 1024 ** 2,
+              "MB": 1024 ** 2, "G": 1024 ** 3, "GB": 1024 ** 3,
+              "TB": 1024 ** 4}.get(unit, 1)
+    return int(value * factor)
+
+
 _MONTHS = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
            "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
 
 
 def _parse_unix_list_time(month: str, day: str, time_or_year: str) -> str:
-    """Best-effort 'Jan  1 12:00' / 'Jan  1  2024' -> 'YYYY-MM-DD HH:MM'."""
+    """Best-effort 'Jan  1 12:00' / 'Jan  1  2024' -> 'YYYY-MM-DD HH:MM'.
+
+    v6 P3: a time without a year is "within the last 6 months" in
+    Unix LIST output — a December file listed in January belongs to
+    LAST year, not this one (the old code always took the current
+    year, so the mtime compare then misjudged it as "different").
+    """
     try:
         mon = _MONTHS.get(month, 1)
         day_i = int(day)
         if ":" in time_or_year:
-            year = time.localtime().tm_year
+            now = time.localtime()
+            year = now.tm_year
+            if mon > now.tm_mon:
+                year -= 1
             hh, mm = time_or_year.split(":", 1)
             return f"{year:04d}-{mon:02d}-{day_i:02d} {int(hh):02d}:{int(mm):02d}"
         return f"{int(time_or_year):04d}-{mon:02d}-{day_i:02d} 00:00"

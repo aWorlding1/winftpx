@@ -84,6 +84,35 @@ class FakeFTP:
         # rename; files assigned directly have no entry, so MDTM
         # fails for them (like a server without MDTM for that file).
         self.mtimes = {}
+        # v6 fault-injection modes.
+        # MDTM always fails (server does not support it).
+        self.mdtm_unsupported = False
+        # MLSD omits the "modify" fact (no usable timestamp).
+        self.mlsd_no_modify = False
+        # The next data command (STOR or RETR) raises a disconnect,
+        # then the server behaves normally again (disconnect-then-
+        # reconnect: the engine must re-establish and continue).
+        self.disconnect_next = False
+        # RETR sends this many bytes, then raises a disconnect. When
+        # retr_swap_on_fail[rel] is set, the remote file is replaced
+        # with those (same-size) bytes at the same moment — another
+        # client swapped the file mid-download.
+        self.retr_fail_after_bytes = None
+        self.retr_swap_on_fail = {}
+        # The next N renames fail (commit-rename failure: the STOR
+        # already landed, so a complete temp is left behind).
+        self.rename_fail_times = 0
+        # Command counts, keyed by verb ("FEAT", "SIZE", "MDTM",
+        # "MLSD", "LIST", "NLST") — capability-probe tests assert a
+        # command is only sent once.
+        self.command_counts = {}
+
+    def _count(self, verb: str) -> None:
+        self.command_counts[verb] = self.command_counts.get(verb, 0) + 1
+
+    def set_mtime(self, rel: str, epoch: float) -> None:
+        """Set a remote file's mtime (as MDTM / MLSD will report it)."""
+        self.mtimes[_clean(rel)] = float(epoch)
 
     # -- path helpers -----------------------------------------------------
     def _resolve(self, name: str) -> str:
@@ -123,9 +152,15 @@ class FakeFTP:
         return "230 ok"
 
     def sendcmd(self, cmd):
+        self._count(str(cmd).split(None, 1)[0].upper())
+        if str(cmd).upper().startswith("FEAT"):
+            # Most phone FTP servers do not implement FEAT.
+            raise Exception("500 FEAT not understood")
         # v5 C5: MDTM answers from the recorded mtimes (UTC); anything
         # else keeps the old fixed reply.
         if str(cmd).upper().startswith("MDTM "):
+            if self.mdtm_unsupported:
+                raise Exception("502 MDTM not implemented")
             rel = _clean(str(cmd).split(None, 1)[1])
             if rel in self.mtimes:
                 import datetime
@@ -133,6 +168,8 @@ class FakeFTP:
                     self.mtimes[rel], datetime.timezone.utc).strftime(
                         "%Y%m%d%H%M%S")
                 return f"213 {stamp}"
+            if rel not in self.files:
+                raise Exception("550 not found")
             raise Exception("550 MDTM not available")
         return "215 UNIX Type: L8"
 
@@ -160,6 +197,9 @@ class FakeFTP:
         return "257 ok"
 
     def mlsd(self, path=None):
+        # Count at entry: a failed MLSD was still SENT (the probe
+        # counts attempts, not successes).
+        self._count("MLSD")
         rel = _clean(path) if path else self.cwd_rel
         if self.mlsd_fail:
             raise Exception("500 MLSD not supported")
@@ -169,10 +209,23 @@ class FakeFTP:
                     and count >= self.mlsd_partial_after):
                 raise Exception("500 MLSD aborted mid-listing")
             count += 1
-            yield name, {"type": "dir" if is_dir else "file",
-                         "size": str(size), "modify": "20261129090000"}
+            facts = {"type": "dir" if is_dir else "file",
+                     "size": str(size)}
+            if not self.mlsd_no_modify:
+                # v6: report the recorded mtime when one exists, so
+                # tests can move a file's timestamp.
+                full = f"{rel}/{name}" if rel else name
+                if full in self.mtimes:
+                    import datetime
+                    facts["modify"] = datetime.datetime.fromtimestamp(
+                        self.mtimes[full],
+                        datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+                else:
+                    facts["modify"] = "20261129090000"
+            yield name, facts
 
     def retrlines(self, cmd, callback):
+        self._count("LIST")
         if self.list_fail:
             raise Exception("500 LIST failed")
         for name, (is_dir, size) in sorted(self._children(self.cwd_rel).items()):
@@ -180,6 +233,7 @@ class FakeFTP:
             callback(f"{perms} 1 u g {size} Jan 29 09:00 {name}")
 
     def nlst(self, path=None):
+        self._count("NLST")
         if self.nlst_fail:
             raise Exception("500 NLST failed")
         rel = _clean(path) if path else self.cwd_rel
@@ -187,17 +241,21 @@ class FakeFTP:
         return [prefix + name for name in sorted(self._children(rel))]
 
     def size(self, name):
+        self._count("SIZE")
         rel = self._resolve(name)
         if self.size_hook is not None:
             self.size_hook(rel)
         if self.size_unsupported:
-            raise Exception("550 SIZE not supported")
+            raise Exception("502 SIZE not implemented")
         if rel in self.files:
             return len(self.files[rel])
         raise Exception("550 not found")
 
     # -- data commands -------------------------------------------------------
     def storbinary(self, cmd, fp, blocksize=8192, callback=None, rest=None):
+        if self.disconnect_next:
+            self.disconnect_next = False
+            raise ConnectionResetError("connection dropped (injected)")
         if self.stor_fail_when_pasv and self.passive:
             raise ConnectionResetError("data connection failed (passive)")
         if self.stor_fail_times > 0:
@@ -245,6 +303,9 @@ class FakeFTP:
         rel = self._resolve(name)
         if rel not in self.files:
             raise Exception("550 not found")
+        if self.disconnect_next:
+            self.disconnect_next = False
+            raise ConnectionResetError("connection dropped (injected)")
         if rest and self.fail_retr_rest:
             raise ftplib.error_perm("550 REST not supported")
         if self.retr_fail_times > 0:
@@ -257,11 +318,25 @@ class FakeFTP:
             # Send only the first half, then report success: the
             # download's size check must catch this (v5 §2.9).
             data = data[:len(data) // 2]
+        sent = 0
         for i in range(start, len(data), blocksize):
-            callback(data[i:i + blocksize])
+            chunk = data[i:i + blocksize]
+            callback(chunk)
+            sent += len(chunk)
+            if (self.retr_fail_after_bytes is not None
+                    and sent >= self.retr_fail_after_bytes):
+                # v6: fail mid-download; another client may have
+                # swapped the remote file at the same moment.
+                if rel in self.retr_swap_on_fail:
+                    self.files[rel] = self.retr_swap_on_fail[rel]
+                    self.mtimes[rel] = time.time()
+                raise ConnectionResetError("connection lost mid-RETR")
         return "226 ok"
 
     def rename(self, src, dst):
+        if self.rename_fail_times > 0:
+            self.rename_fail_times -= 1
+            raise Exception("550 rename failed (injected)")
         if self.on_before_rename is not None:
             self.on_before_rename(src, dst)
         s, d = self._resolve(src), self._resolve(dst)

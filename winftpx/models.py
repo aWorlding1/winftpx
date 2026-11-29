@@ -30,14 +30,19 @@ class TransferSkipped(Exception):
     ``task.skipped = True`` so the UI can show "已跳过" instead of 失败.
     ``unchanged=True`` means the remote file was compared (size, and
     mtime when available) and found identical — the UI shows
-    "已跳过（未改动）".
+    "已跳过（未改动）". ``unverified=True`` (v6 P2-2) means the file
+    exists but its content could NEVER be compared (e.g. SIZE is
+    unsupported) — the skip is conservative, ``verified`` stays False
+    and the UI shows "已跳过（无法核对内容）" instead of claiming the
+    file is unchanged.
     """
 
     def __init__(self, message: str, final_name: str = "",
-                 unchanged: bool = False):
+                 unchanged: bool = False, unverified: bool = False):
         super().__init__(message)
         self.final_name = final_name
         self.unchanged = unchanged
+        self.unverified = unverified
 
 
 @dataclass
@@ -64,6 +69,11 @@ class Device:
     # v5 M9: last time this device answered a probe / connected,
     # local time "YYYY-MM-DD HH:MM" or "" when never seen online.
     last_seen: str = ""
+    # v6 S3: device organisation (all optional; old devices.json
+    # files without them load exactly as before).
+    group: str = ""
+    pinned: bool = False
+    note: str = ""
 
     def __repr__(self) -> str:
         # Passwords must never appear in logs via a dataclass repr.
@@ -71,7 +81,8 @@ class Device:
                 f"name={self.name!r}, prefix={self.prefix!r}, port={self.port!r}, "
                 f"enabled={self.enabled!r}, last_remote_dir={self.last_remote_dir!r}, "
                 f"username={self.username!r}, password={'***' if self.password else ''!r}, "
-                f"last_seen={self.last_seen!r})")
+                f"last_seen={self.last_seen!r}, group={self.group!r}, "
+                f"pinned={self.pinned!r}, note={self.note!r})")
 
     def __post_init__(self):
         # Audit #16: validate / normalise instead of silently building
@@ -102,10 +113,13 @@ class Device:
         if suffix == "0":
             # .0 is the network address of a /24, not a host.
             raise ValueError("IP 最后一段无效: '0' 是网络地址，不能作为设备地址")
-        if suffix and self.prefix and any(c.isalpha() for c in self.prefix.rstrip(".")) \
-                and not self.prefix.endswith("."):
+        if suffix and self.prefix and any(c.isalpha() for c in self.prefix.rstrip(".")):
+            # v6 P3: a letter prefix + a numeric suffix is never a
+            # valid host, trailing dot or not ("example.com." + "10"
+            # = "example.com.10"). A bare hostname prefix with an
+            # EMPTY suffix is still legal — it IS the host.
             raise ValueError(
-                f"网段前缀无效: {self.prefix!r}（主机名前缀须以 . 结尾，"
+                f"网段前缀无效: {self.prefix!r}（主机名前缀不能再拼数字后缀，"
                 f"否则会拼出 {self.prefix}{suffix} 这样的地址）")
         try:
             self.port = int(self.port)
@@ -125,10 +139,22 @@ class Device:
         self.password = str(self.password or "")
         self.last_seen = str(self.last_seen or "")
         if self.last_seen:
+            import datetime as _dt
             import re as _re
             if not _re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}",
                                  self.last_seen):
                 self.last_seen = ""
+            else:
+                # v6 P3: the format check alone accepted impossible
+                # dates like "2026-13-45 99:99" — validate for real.
+                try:
+                    _dt.datetime.strptime(self.last_seen, "%Y-%m-%d %H:%M")
+                except ValueError:
+                    self.last_seen = ""
+        # v6 S3: organisation fields (plain strings / bool).
+        self.group = str(self.group or "")
+        self.pinned = bool(self.pinned)
+        self.note = str(self.note or "")
 
     @property
     def host(self) -> str:
@@ -199,8 +225,16 @@ class TransferTask:
     verified: bool = False
     # v5 M8/S3: why this task was skipped, "" or "未改动" (content
     # compared identical). The UI shows "已跳过（未改动）" for the
-    # latter instead of a plain "已跳过".
+    # latter instead of a plain "已跳过". v6 P2-2: "无法判断" means the
+    # file exists but its content could not be compared at all.
     skip_reason: str = ""
+    # v6 M7: per-task conflict-policy override ("" = use the engine's
+    # global policy). Set by the UI via set_task_conflict_policy().
+    conflict_policy_override: str = ""
+    # v6 M2: remote mtime (epoch seconds) captured on the first
+    # download attempt; a retry/resume compares the live remote
+    # mtime against it and restarts from zero when the file changed.
+    remote_mtime: float = 0.0
     # v5 M7: True when this task only creates a remote directory
     # (empty folder upload) — no bytes are sent.
     is_dir: bool = False

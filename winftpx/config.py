@@ -63,6 +63,9 @@ MAX_UPLOAD_RECOVERY_ATTEMPTS = 1
 DEFAULT_RETRY_DOWNLOAD_ATTEMPTS = MAX_DOWNLOAD_RECOVERY_ATTEMPTS + 1
 DEFAULT_RETRY_UPLOAD_ATTEMPTS = MAX_UPLOAD_RECOVERY_ATTEMPTS + 1
 DEFAULT_SPEED_LIMIT_KBPS = 0  # v5 M10: 0 = unlimited
+# v6 M1: server temp files older than this many days are treated as
+# stale and cleaned up (task deleted / pruned / paused too long).
+DEFAULT_TEMP_MAX_AGE_DAYS = 7
 
 CONFLICT_POLICIES = ("rename", "overwrite", "skip")
 DEFAULT_CONFLICT_POLICY = "rename"
@@ -128,6 +131,8 @@ class ConfigManager:
         self.retry_download_attempts = DEFAULT_RETRY_DOWNLOAD_ATTEMPTS
         self.retry_upload_attempts = DEFAULT_RETRY_UPLOAD_ATTEMPTS
         self.retry_base_seconds = DOWNLOAD_RETRY_BASE_SECONDS
+        # v6 M1: stale server-temp age limit (days).
+        self.temp_max_age_days = DEFAULT_TEMP_MAX_AGE_DAYS
 
     # -- validation -----------------------------------------------------
     @staticmethod
@@ -250,6 +255,13 @@ class ConfigManager:
                     "retry_base_seconds", DOWNLOAD_RETRY_BASE_SECONDS))))
         except (TypeError, ValueError):
             self.retry_base_seconds = DOWNLOAD_RETRY_BASE_SECONDS
+        # v6 M1: stale-temp age limit, 1–365 days.
+        try:
+            self.temp_max_age_days = max(
+                1, min(365, int(settings.get(
+                    "temp_max_age_days", DEFAULT_TEMP_MAX_AGE_DAYS))))
+        except (TypeError, ValueError):
+            self.temp_max_age_days = DEFAULT_TEMP_MAX_AGE_DAYS
 
     def load(self) -> List[Device]:
         with self.lock:
@@ -304,7 +316,13 @@ class ConfigManager:
 
             # Audit #12: well-formed JSON with the wrong top-level type
             # (a list, a string, …) used to raise in .get().
+            # v6 P1-2: this is "the file's content is unusable", exactly
+            # like corrupt JSON — set the guard so a later save can
+            # never overwrite the user's original file. (The original
+            # is still in place; nothing was isolated because the
+            # bytes themselves are fine, only their shape is wrong.)
             if not isinstance(data, dict):
+                self._loaded_defaults_because_corrupt = True
                 self.load_warning = (
                     f"devices.json 顶层不是对象（是 {type(data).__name__}），"
                     "已恢复默认设备。")
@@ -325,6 +343,10 @@ class ConfigManager:
             if raw_devices is None:
                 raw_devices = []
             if not isinstance(raw_devices, list):
+                # v6 P1-2: same guard as the corrupt-file branches —
+                # the user's hand-written content must not be
+                # overwritten by a save that follows this load.
+                self._loaded_defaults_because_corrupt = True
                 self.load_warning += " devices 不是列表，已忽略设备列表。"
                 raw_devices = []
             devices = []
@@ -372,6 +394,10 @@ class ConfigManager:
                         username=str(raw.get("username") or ""),
                         password=str(raw.get("password") or ""),
                         last_seen=str(raw.get("last_seen") or ""),
+                        # v6 S3: organisation fields, same treatment.
+                        group=str(raw.get("group") or ""),
+                        pinned=bool(raw.get("pinned", False)),
+                        note=str(raw.get("note") or ""),
                     ))
                 except ValueError as exc:
                     # Audit #16: invalid device (bad suffix / port) is
@@ -414,6 +440,8 @@ class ConfigManager:
                 "retry_download_attempts": self.retry_download_attempts,
                 "retry_upload_attempts": self.retry_upload_attempts,
                 "retry_base_seconds": self.retry_base_seconds,
+                # v6 M1
+                "temp_max_age_days": self.temp_max_age_days,
             })
             self.settings = settings
             data = {
@@ -425,6 +453,7 @@ class ConfigManager:
                     "last_remote_dir": d.last_remote_dir,
                     "username": d.username, "password": d.password,
                     "last_seen": d.last_seen,
+                    "group": d.group, "pinned": d.pinned, "note": d.note,
                 } for d in devices],
             }
             atomic_write_json(self.path, data)
