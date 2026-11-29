@@ -1,0 +1,2401 @@
+# -*- coding: utf-8 -*-
+"""PySide6 main window (v3).
+
+Selection UX (the main complaint in v3):
+- Clicking ANYWHERE on a queue/remote row toggles its checkbox — the
+  tiny checkbox is no longer the only target. cellClicked on col 0
+  returns (Qt already toggled it); other columns flip col 0, which
+  flows through the existing itemChanged handlers. Double-click
+  therefore toggles twice (net zero) and must NOT toggle again.
+- Devices use custom setItemWidget rows (QCheckBox + labels);
+  QCheckBox.toggled is the sole check entry. Clicking the row (not
+  the checkbox) toggles the checkbox via the row widget's
+  mousePressEvent; clicking the checkbox itself toggles it once.
+  Checking a device activates it; unchecking never activates.
+- Big indicators (22px, theme.py), row height 36, col 0 width 56.
+  Space toggles the current row, Ctrl+A checks all VISIBLE rows,
+  Delete removes checked queue items (with confirm). Header col 0
+  toggles select-all. Checked rows are painted ROW_SELECTED across
+  the whole row. Summary shows "已勾选 N 个文件".
+- Folder transfer: "添加文件夹" / drag a folder keeps the folder
+  structure (LocalFileItem.remote_rel_path); queue shows the relative
+  path. Remote folders can be entered (double-click), browsed with
+  breadcrumbs, downloaded whole, created and deleted.
+
+Other v3 fixes vs v2: tables are non-editable, remote checks survive
+refreshes, device checks/active survive list rebuilds, runtime
+settings (TTL / history flush) are actually applied, scan is
+re-entrancy guarded, all timers stop on close, auto-activation only
+once at startup, set-all only touches visible rows, progress uses the
+percent passed by the engine (not the mutable task.transferred),
+Send button sits with the queue actions, done files can be resent,
+toast is a queue (max 3), status bar shows total progress, window
+geometry is remembered (QSettings), queue has its own search box.
+
+v4 additions: LAN scan for FTP servers (device panel), pause/resume
+(queue context menu + pause-all/resume-all, task.transferred kept
+as the resume offset), remote rename (context menu, via
+engine.rename_remote), file-type icons in the name column
+(QFileIconProvider, cached by extension), Ctrl+V pastes clipboard
+file URLs into the queue, and the active device's last remote
+directory is remembered (Device.last_remote_dir, restored when the
+device becomes active, root fallback if listing it fails).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from PySide6.QtCore import (
+    QFileInfo, QObject, QSize, Qt, QTimer, Signal, QEvent, QSettings, QUrl,
+)
+from PySide6.QtGui import (
+    QBrush, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon,
+)
+from PySide6.QtWidgets import (
+    QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
+    QFileDialog, QFileIconProvider, QFrame, QHBoxLayout, QInputDialog,
+    QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QLineEdit,
+)
+
+from ..config import ConfigManager, LOCAL_ROOT, REMOTE_ROOT
+from ..ftp_client import FTPConnectionManager
+from ..history import HistoryManager
+from ..logging_setup import debug_log
+from ..models import Device, LocalFileItem, RemoteFile, TransferTask
+from ..theme import palette, qt_stylesheet
+from ..transfer import TransferEngine
+from ..utils import (
+    compact_error, display_error, format_eta, format_size, format_speed,
+    get_file_type, format_remote_time, format_percent, normalise_path_key,
+)
+from .dialogs import (
+    DeviceDialog, HistoryDialog, LanScanDialog, PrefixDialog,
+    RuntimeSettingsDialog, show_error_details,
+)
+
+DEVICE_NAME_HINTS = ["android", "swiftp", "swftp", "primitive ftpd",
+                     "ftpserver", "ftp server"]
+MAX_DROP_FILES = 5000
+
+QUEUE_HEADERS = ["选择", "文件名", "大小", "状态", "进度", "错误信息"]
+REMOTE_HEADERS = ["选择", "文件名", "大小", "修改时间", "类型"]
+STATUS_TEXT = {"pending": "待发送", "uploading": "上传中", "done": "完成",
+               "failed": "失败", "attention": "待确认", "canceled": "已取消",
+               "skipped": "已跳过", "paused": "已暂停"}
+CONFLICT_LABELS = {"rename": "重命名", "overwrite": "覆盖", "skip": "跳过"}
+
+
+def _rel_display(item: LocalFileItem) -> str:
+    """Relative path under the remote root, or plain filename.
+
+    Defensive: LocalFileItem.remote_rel_path is added by the core v3
+    work; getattr works whether or not that field has landed yet.
+    """
+    rel = getattr(item, "remote_rel_path", "") or ""
+    return rel.replace("\\", "/") if rel else Path(item.path).name
+
+
+def _set_rel(item: LocalFileItem, rel: str) -> None:
+    setattr(item, "remote_rel_path", rel.replace("\\", "/"))
+
+
+class UiBridge(QObject):
+    """Worker threads call ``bridge.invoke.emit(fn)``; ``fn`` runs on
+    the Qt GUI thread via a queued signal. The engine never touches
+    a widget directly."""
+    invoke = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.invoke.connect(self._run, Qt.QueuedConnection)
+
+    def _run(self, fn):
+        try:
+            fn()
+        except Exception as exc:
+            debug_log(f"UI 回调异常: {exc!r}")
+
+
+class _DeviceRowWidget(QWidget):
+    """One device row: checkbox + name/address/status labels.
+
+    Clicking the row (labels / background) toggles the checkbox.
+    Clicking the checkbox itself is handled by the checkbox, so this
+    handler does not fire for it (the child accepts the event first)
+    and there is no double toggle.
+    """
+
+    def __init__(self, checkbox: QCheckBox, parent=None):
+        super().__init__(parent)
+        self._checkbox = checkbox
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._checkbox.isEnabled():
+            self._checkbox.setChecked(not self._checkbox.isChecked())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, config_manager: ConfigManager, data_dir: Path):
+        super().__init__()
+        self.config_manager = config_manager
+        self.data_dir = Path(data_dir)
+        self.devices: List[Device] = config_manager.load()
+        self.connections = FTPConnectionManager(self.devices)
+        runtime = config_manager.runtime_settings
+        self.history_manager = HistoryManager(
+            data_dir / "transfer_history.json",
+            flush_delay_seconds=runtime["history_flush_delay_ms"] / 1000.0)
+        self.bridge = UiBridge()
+        # Conflict policy (v3 core): passed to the engine at
+        # construction; later changes go through set_conflict_policy().
+        self._conflict_policy = str(
+            getattr(config_manager, "conflict_policy", None)
+            or config_manager.settings.get("conflict_policy", "rename")
+            or "rename")
+        if self._conflict_policy not in CONFLICT_LABELS:
+            self._conflict_policy = "rename"
+        self.engine = TransferEngine(
+            self.connections, self.history_manager,
+            post_to_ui=self.bridge.invoke.emit,
+            max_parallel=runtime["max_parallel_transfers"],
+            progress_interval_ms=runtime["progress_ui_interval_ms"],
+            conflict_policy=self._conflict_policy)
+        self.engine.on_task_started = self._on_task_started
+        self.engine.on_task_progress = self._on_task_progress
+        self.engine.on_task_finished = self._on_task_finished
+        self.engine.on_remote_operation = self._on_remote_operation
+        self._apply_runtime_settings(runtime)
+
+        self._closing = False
+        self._settings = QSettings("WinFTPx", "WinFTPx")
+
+        self.device_status: Dict[str, str] = {}
+        self.device_checked: Dict[str, bool] = {}
+        self.device_widgets: Dict[str, dict] = {}
+        self.active_device_id: Optional[str] = None
+        self.current_remote_dir = REMOTE_ROOT
+        self.remote_files: List[RemoteFile] = []
+        self.file_checked: Dict[str, bool] = {}
+        self.local_files: List[LocalFileItem] = []
+        self._last_dir = str(config_manager.settings.get("last_dir") or LOCAL_ROOT)
+        self._probing: set = set()
+        self._auto_activated_done = False
+        self._signal_block_depth: Dict[int, int] = {}
+        self._remote_sort_key: Optional[str] = None
+        self._remote_sort_reverse = False
+        self._row_selected_color = QColor(palette(config_manager.theme_dark)["ROW_SELECTED"])
+
+        # File-type icons (v4): one QFileIconProvider, icons cached by
+        # extension so a 1000-row list does not re-create them.
+        self._icon_provider = QFileIconProvider()
+        self._icon_cache: Dict[str, QIcon] = {}
+        # QFileIconProvider returns a null icon for files that do not
+        # exist (remote files only exist on the phone), so one empty
+        # probe file per extension stands in for them.
+        self._icon_probe_dir = Path(tempfile.mkdtemp(prefix="winftpx-icons-"))
+        self._lan_scan_dialog = None
+        # Overall-progress bookkeeping for pause/resume (v4): a resumed
+        # task re-emits started, so its bytes must be counted once.
+        self._running_task_ids: set = set()
+        self._counted_task_ids: set = set()
+
+        # Toast queue (max 3, shown one after another).
+        self._toast_queue: List[Tuple[str, int]] = []
+        self._toast_showing = False
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._on_toast_timeout)
+
+        # Overall (total) progress, shown in the status bar.
+        self._task_bytes: Dict[str, int] = {}
+        self._overall = {"total_bytes": 0, "task_count": 0, "done_count": 0,
+                         "active": 0, "started_at": 0.0}
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._apply_remote_filter)
+        self._queue_search_timer = QTimer(self)
+        self._queue_search_timer.setSingleShot(True)
+        self._queue_search_timer.timeout.connect(self._apply_queue_filter)
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save_config_now)
+        self._remote_refresh_timer = QTimer(self)
+        self._remote_refresh_timer.setSingleShot(True)
+        self._remote_refresh_timer.timeout.connect(self.refresh_active_device)
+        self._auto_refresh_timer = QTimer(self)
+        self._auto_refresh_timer.timeout.connect(self._auto_refresh_tick)
+
+        self.setWindowTitle("Windows FTP 文件传输")
+        self.resize(1360, 880)
+        self.setMinimumSize(1100, 700)
+        self.setAcceptDrops(True)
+        LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
+
+        self._build_ui()
+        self._apply_theme(config_manager.theme_dark, save=False)
+        geometry = self._settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        window_state = self._settings.value("windowState")
+        if window_state is not None:
+            self.restoreState(window_state)
+        self._rebuild_device_list()
+        self._rebuild_queue_table()
+        self._update_summary()
+        self._update_empty_states()
+
+        if config_manager.load_warning:
+            QMessageBox.warning(self, "配置恢复", config_manager.load_warning)
+        QTimer.singleShot(300, self.scan_all_devices)
+        self._auto_refresh_timer.start(30000)
+
+    # ------------------------------------------------------------------
+    # Signals-blocking helper (nesting-safe: only the outermost call
+    # actually unblocks — v2's inner blockSignals(False) undid the
+    # outer block mid-rebuild).
+    # ------------------------------------------------------------------
+    @contextmanager
+    def _signals_blocked(self, widget):
+        key = id(widget)
+        depth = self._signal_block_depth.get(key, 0)
+        if depth == 0:
+            widget.blockSignals(True)
+        self._signal_block_depth[key] = depth + 1
+        try:
+            yield
+        finally:
+            depth = self._signal_block_depth[key] - 1
+            self._signal_block_depth[key] = depth
+            if depth <= 0:
+                widget.blockSignals(False)
+                self._signal_block_depth.pop(key, None)
+
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(10, 10, 10, 8)
+
+        header = QHBoxLayout()
+        title = QLabel("Windows FTP")
+        title.setObjectName("title")
+        header.addWidget(title)
+        header.addStretch()
+        self.scan_btn = QPushButton("扫描设备")
+        self.scan_btn.clicked.connect(self.scan_all_devices)
+        header.addWidget(self.scan_btn)
+        self.menu_btn = QPushButton("菜单")
+        self.menu_btn.clicked.connect(self._show_main_menu)
+        header.addWidget(self.menu_btn)
+        self.theme_btn = QPushButton("深色模式")
+        self.theme_btn.clicked.connect(self.toggle_theme)
+        header.addWidget(self.theme_btn)
+        outer.addLayout(header)
+
+        self.summary_label = QLabel("正在准备工作区……")
+        self.summary_label.setObjectName("subtitle")
+        outer.addWidget(self.summary_label)
+        self.toast_label = QLabel("")
+        self.toast_label.setObjectName("subtitle")
+        outer.addWidget(self.toast_label)
+
+        splitter = QSplitter(Qt.Horizontal)
+        outer.addWidget(splitter, 1)
+
+        # -- left: devices ---------------------------------------------
+        device_card = QFrame()
+        device_card.setObjectName("card")
+        dl = QVBoxLayout(device_card)
+        dhead = QHBoxLayout()
+        dhead.addWidget(QLabel("设备书签"))
+        add_dev = QPushButton("+")
+        add_dev.setFixedWidth(36)
+        add_dev.clicked.connect(lambda: self._device_dialog(None))
+        dhead.addWidget(add_dev)
+        dl.addLayout(dhead)
+        self.device_summary_label = QLabel("可勾选多个目标设备")
+        self.device_summary_label.setObjectName("cardTitle")
+        dl.addWidget(self.device_summary_label)
+        dact = QHBoxLayout()
+        for text, fn in [("全选", lambda: self.select_all_devices(True)),
+                         ("清空", lambda: self.select_all_devices(False)),
+                         ("刷新", self.scan_all_devices)]:
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            dact.addWidget(b)
+        dl.addLayout(dact)
+        self.lan_scan_btn = QPushButton("扫描局域网 FTP")
+        self.lan_scan_btn.clicked.connect(self._open_lan_scan)
+        dl.addWidget(self.lan_scan_btn)
+        self.device_empty_label = QLabel("还没有设备 — 点 + 添加设备，或点“扫描设备”。")
+        self.device_empty_label.setObjectName("cardTitle")
+        self.device_empty_label.setWordWrap(True)
+        dl.addWidget(self.device_empty_label)
+        self.device_list = QListWidget()
+        self.device_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.device_list.customContextMenuRequested.connect(self._device_context_menu)
+        dl.addWidget(self.device_list, 1)
+        splitter.addWidget(device_card)
+
+        # -- middle: local queue ----------------------------------------
+        queue_card = QFrame()
+        queue_card.setObjectName("card")
+        ql = QVBoxLayout(queue_card)
+        qhead = QHBoxLayout()
+        qhead.addWidget(QLabel("本地待发送"))
+        self.send_btn = QPushButton("⬆ 发送")
+        self.send_btn.setObjectName("accent")
+        self.send_btn.clicked.connect(self.upload_from_queue)
+        for text, fn in [("添加", self.add_local_files),
+                         ("添加文件夹", self.add_local_folder),
+                         ("全选", lambda: self.set_all_queue_checked(True)),
+                         ("移除", self.remove_selected_local_files),
+                         ("重试", self.retry_failed_local_files),
+                         ("全部暂停", self._pause_all_tasks),
+                         ("全部继续", self._resume_all_tasks)]:
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            qhead.addWidget(b)
+        qhead.addWidget(self.send_btn)
+        ql.addLayout(qhead)
+        self.queue_summary_label = QLabel("将文件加入队列后，勾选项目并发送到已选设备。")
+        self.queue_summary_label.setObjectName("subtitle")
+        ql.addWidget(self.queue_summary_label)
+        ql.addWidget(QLabel(f"本地目录：{LOCAL_ROOT}"))
+        qsearch = QHBoxLayout()
+        qsearch.addWidget(QLabel("搜索"))
+        self.queue_search_entry = QLineEdit()
+        self.queue_search_entry.setPlaceholderText("按文件名过滤队列…")
+        self.queue_search_entry.textChanged.connect(
+            lambda: self._queue_search_timer.start(200))
+        qsearch.addWidget(self.queue_search_entry)
+        ql.addLayout(qsearch)
+        self.queue_empty_label = QLabel(
+            "队列为空 — 把文件或文件夹拖到这里，或点“添加”/“添加文件夹”。")
+        self.queue_empty_label.setObjectName("cardTitle")
+        self.queue_empty_label.setWordWrap(True)
+        ql.addWidget(self.queue_empty_label)
+        self.queue_table = QTableWidget(0, len(QUEUE_HEADERS))
+        self.queue_table.setHorizontalHeaderLabels(QUEUE_HEADERS)
+        _qh = self.queue_table.horizontalHeaderItem(0)
+        if _qh is not None:
+            _qh.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            _qh.setCheckState(Qt.Unchecked)
+        self.queue_table.setAlternatingRowColors(True)
+        self.queue_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.queue_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.queue_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.queue_table.verticalHeader().setDefaultSectionSize(36)
+        self.queue_table.horizontalHeader().setStretchLastSection(True)
+        self.queue_table.setColumnWidth(0, 56)
+        self.queue_table.setColumnWidth(1, 260)
+        self.queue_table.setColumnWidth(2, 80)
+        self.queue_table.setColumnWidth(3, 80)
+        self.queue_table.setColumnWidth(4, 70)
+        self.queue_table.itemChanged.connect(self._on_queue_checked)
+        self.queue_table.cellClicked.connect(self._on_queue_cell_clicked)
+        self.queue_table.cellDoubleClicked.connect(self._on_queue_double_clicked)
+        self.queue_table.horizontalHeader().sectionClicked.connect(
+            self._on_queue_header_clicked)
+        self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue_table.customContextMenuRequested.connect(self._queue_context_menu)
+        self.queue_table.installEventFilter(self)
+        ql.addWidget(self.queue_table, 1)
+        splitter.addWidget(queue_card)
+
+        # -- right: remote files ----------------------------------------
+        remote_card = QFrame()
+        remote_card.setObjectName("card")
+        rl = QVBoxLayout(remote_card)
+        rhead = QHBoxLayout()
+        self.active_device_label = QLabel("未选择设备")
+        rhead.addWidget(self.active_device_label)
+        for text, fn in [("新建文件夹", self._create_remote_folder),
+                         ("⬇ 取回", self.download_selected),
+                         ("全选", lambda: self.set_all_files(True)),
+                         ("刷新", self.refresh_active_device)]:
+            b = QPushButton(text)
+            if text.startswith("⬇"):
+                b.setObjectName("accent")
+            b.clicked.connect(fn)
+            rhead.addWidget(b)
+        rl.addLayout(rhead)
+        # Breadcrumb: back button + clickable path segments.
+        crumb = QHBoxLayout()
+        self.back_btn = QPushButton("← 返回上级")
+        self.back_btn.clicked.connect(self._go_remote_parent)
+        crumb.addWidget(self.back_btn)
+        self.breadcrumb_layout = QHBoxLayout()
+        crumb.addLayout(self.breadcrumb_layout, 1)
+        rl.addLayout(crumb)
+        rctx = QHBoxLayout()
+        self.remote_path_label = QLabel(f"远程目录：{REMOTE_ROOT}")
+        rctx.addWidget(self.remote_path_label)
+        rctx.addStretch()
+        rctx.addWidget(QLabel("搜索"))
+        self.search_entry = QLineEdit()
+        self.search_entry.setFixedWidth(160)
+        self.search_entry.textChanged.connect(
+            lambda: self._search_timer.start(200))
+        rctx.addWidget(self.search_entry)
+        rl.addLayout(rctx)
+        self.remote_empty_label = QLabel("此文件夹为空")
+        self.remote_empty_label.setObjectName("cardTitle")
+        rl.addWidget(self.remote_empty_label)
+        self.remote_table = QTableWidget(0, len(REMOTE_HEADERS))
+        self.remote_table.setHorizontalHeaderLabels(REMOTE_HEADERS)
+        _rh = self.remote_table.horizontalHeaderItem(0)
+        if _rh is not None:
+            _rh.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            _rh.setCheckState(Qt.Unchecked)
+        self.remote_table.setAlternatingRowColors(True)
+        self.remote_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.remote_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.remote_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.remote_table.verticalHeader().setDefaultSectionSize(36)
+        self.remote_table.horizontalHeader().setStretchLastSection(True)
+        self.remote_table.horizontalHeader().setSortIndicatorShown(True)
+        self.remote_table.setColumnWidth(0, 56)
+        self.remote_table.setColumnWidth(1, 260)
+        self.remote_table.setColumnWidth(2, 90)
+        self.remote_table.setColumnWidth(3, 140)
+        self.remote_table.setColumnWidth(4, 80)
+        self.remote_table.horizontalHeader().sectionClicked.connect(self._on_remote_header_clicked)
+        self.remote_table.itemChanged.connect(self._on_remote_checked)
+        self.remote_table.cellClicked.connect(self._on_remote_cell_clicked)
+        self.remote_table.cellDoubleClicked.connect(self._on_remote_double_clicked)
+        self.remote_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.remote_table.customContextMenuRequested.connect(self._remote_context_menu)
+        self.remote_table.installEventFilter(self)
+        rl.addWidget(self.remote_table, 1)
+        splitter.addWidget(remote_card)
+        splitter.setSizes([240, 560, 560])
+
+        # -- bottom: monitor --------------------------------------------
+        monitor = QFrame()
+        monitor.setObjectName("card")
+        ml = QVBoxLayout(monitor)
+        mhead = QHBoxLayout()
+        mhead.addWidget(QLabel("传输监视器"))
+        mhead.addStretch()
+        for text, fn in [("本地目录", lambda: self._open_in_explorer(LOCAL_ROOT)),
+                         ("历史", lambda: self.show_history(None)),
+                         ("取消", self.engine.cancel_all)]:
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            mhead.addWidget(b)
+        ml.addLayout(mhead)
+        self.transfer_label = QLabel("没有传输任务")
+        self.transfer_label.setObjectName("subtitle")
+        ml.addWidget(self.transfer_label)
+        self.progress = QProgressBar()
+        self.progress.setMaximum(100)
+        self.progress.setValue(0)
+        ml.addWidget(self.progress)
+        outer.addWidget(monitor)
+
+        self.statusBar().showMessage("就绪")
+
+    # ------------------------------------------------------------------
+    # Keyboard: Space toggles current row, Ctrl+A checks visible rows,
+    # Delete (queue) removes checked items. Installed as an event
+    # filter on both tables so no QTableWidget subclass is needed.
+    # ------------------------------------------------------------------
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.KeyPress:
+            table = obj if obj in (self.queue_table, self.remote_table) else None
+            if table is not None:
+                if event.key() == Qt.Key_Space:
+                    row = table.currentRow()
+                    if row >= 0:
+                        self._flip_row_check(table, row)
+                    return True
+                if event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_A:
+                    self._set_all_visible_checked(table, True)
+                    return True
+                if obj is self.queue_table and event.key() == Qt.Key_Delete:
+                    self.remove_selected_local_files()
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _flip_row_check(self, table, row: int):
+        check = table.item(row, 0)
+        if check is not None and check.flags() & Qt.ItemIsUserCheckable:
+            check.setCheckState(
+                Qt.Unchecked if check.checkState() == Qt.Checked else Qt.Checked)
+
+    # ------------------------------------------------------------------
+    # File-type icons (v4) — QFileIconProvider, cached by extension.
+    # The icon goes on the name-column item (col 1) only, so it never
+    # interferes with the checkbox column or row-click toggling.
+    # ------------------------------------------------------------------
+    def _file_icon(self, name: str, is_dir: bool = False,
+                   local_path: Optional[str] = None) -> QIcon:
+        if is_dir:
+            icon = self._icon_cache.get("__dir__")
+            if icon is None:
+                icon = self._icon_provider.icon(QFileIconProvider.Folder)
+                self._icon_cache["__dir__"] = icon
+            return icon
+        ext = Path(local_path or name).suffix.lower()
+        icon = self._icon_cache.get(ext)
+        if icon is None:
+            if local_path:
+                probe = local_path
+            elif ext:
+                # Remote file: probe with a real (empty) file of the
+                # same extension — QFileIconProvider gives a null icon
+                # for a path that does not exist.
+                probe = str(self._icon_probe_dir / f"probe{ext}")
+                try:
+                    Path(probe).touch(exist_ok=True)
+                except OSError:
+                    probe = ""
+            else:
+                probe = ""
+            if probe:
+                icon = self._icon_provider.icon(QFileInfo(probe))
+            if icon is None or icon.isNull():
+                icon = self._icon_provider.icon(QFileIconProvider.File)
+            self._icon_cache[ext] = icon
+        return icon
+
+    # ------------------------------------------------------------------
+    # Paste to add (v4): Ctrl+V with file URLs on the clipboard adds
+    # those files/folders to the queue (same expansion as drag-drop).
+    # Text inputs handle Ctrl+V themselves, so this only fires when
+    # the focus is on a table / the main window — never hijack a
+    # search box or a dialog's paste.
+    # ------------------------------------------------------------------
+    def keyPressEvent(self, event):
+        if event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_V:
+            focus = QApplication.focusWidget()
+            if focus is not None and isinstance(
+                    focus, (QLineEdit, QPlainTextEdit, QTextEdit, QComboBox)):
+                super().keyPressEvent(event)
+                return
+            mime = QApplication.clipboard().mimeData()
+            if mime is not None and mime.hasUrls():
+                paths = [Path(url.toLocalFile()) for url in mime.urls()
+                         if url.toLocalFile()]
+                if paths:
+                    threading.Thread(
+                        target=self._expand_dropped_paths, args=(paths,),
+                        daemon=True).start()
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
+
+    def _set_all_visible_checked(self, table, value: bool):
+        with self._signals_blocked(table):
+            for row in range(table.rowCount()):
+                if table.isRowHidden(row):
+                    continue
+                check = table.item(row, 0)
+                if check is not None and check.flags() & Qt.ItemIsUserCheckable:
+                    check.setCheckState(Qt.Checked if value else Qt.Unchecked)
+        # itemChanged was blocked: sync the models directly.
+        if table is self.queue_table:
+            for item in self.local_files:
+                row = self._queue_row_for_id(item.id)
+                if row is not None and not table.isRowHidden(row):
+                    item.checked = value
+            self._repaint_queue_checked_rows()
+        else:
+            for row in range(table.rowCount()):
+                if table.isRowHidden(row):
+                    continue
+                name_item = table.item(row, 1)
+                if name_item:
+                    self.file_checked[name_item.text()] = value
+            self._repaint_remote_checked_rows()
+        self._update_summary()
+
+    # ------------------------------------------------------------------
+    # Theme — one stylesheet swap, no rebuild, debounced save
+    # ------------------------------------------------------------------
+    def _apply_theme(self, dark: bool, save: bool = True):
+        p = palette(dark)
+        self._row_selected_color = QColor(p["ROW_SELECTED"])
+        QApplication.instance().setStyleSheet(qt_stylesheet(p))
+        self.theme_btn.setText("浅色模式" if dark else "深色模式")
+        self.config_manager.theme_dark = dark
+        self._repaint_checked_rows()
+        if save:
+            self._save_timer.start(500)
+
+    def toggle_theme(self):
+        self._apply_theme(not self.config_manager.theme_dark, save=True)
+        self._notify("已切换为" + ("深色模式" if self.config_manager.theme_dark else "浅色模式"))
+
+    def _save_config_now(self):
+        try:
+            self.config_manager.settings["last_dir"] = self._last_dir
+            self.config_manager.settings["conflict_policy"] = self._conflict_policy
+            self.config_manager.save(self.devices)
+        except Exception as exc:
+            debug_log(f"配置保存失败: {exc!r}")
+
+    # ------------------------------------------------------------------
+    # Runtime settings — actually applied (v2 left TTL / flush delay
+    # as placebos). Uses core setters when they exist, otherwise the
+    # attributes the core reads / will read.
+    # ------------------------------------------------------------------
+    def _apply_runtime_settings(self, runtime: Dict):
+        validated = self.config_manager._validated_runtime_settings(runtime)
+        self.config_manager.runtime_settings = validated
+        self.engine.apply_runtime(validated["max_parallel_transfers"],
+                                  validated["progress_ui_interval_ms"])
+        delay = validated["history_flush_delay_ms"] / 1000.0
+        hm = self.history_manager
+        if hasattr(hm, "set_flush_delay"):
+            hm.set_flush_delay(delay)
+        else:
+            hm.flush_delay_seconds = delay
+        ttl = validated["connection_health_ttl_seconds"]
+        for conn in list(self.connections.connections.values()):
+            if hasattr(conn, "set_health_ttl"):
+                conn.set_health_ttl(ttl)
+            else:
+                setattr(conn, "health_ttl_seconds", ttl)
+
+    def _apply_conflict_policy(self, policy: str):
+        """Apply a conflict policy everywhere: engine (live, via the
+        v3 setter), config (persisted on save), and this window's copy."""
+        if policy not in CONFLICT_LABELS:
+            policy = "rename"
+        self._conflict_policy = policy
+        self.config_manager.settings["conflict_policy"] = policy
+        setter = getattr(self.engine, "set_conflict_policy", None)
+        if callable(setter):
+            setter(policy)
+        setter = getattr(self.config_manager, "set_conflict_policy", None)
+        if callable(setter):
+            setter(policy)
+
+    # ------------------------------------------------------------------
+    # Small helpers
+    # ------------------------------------------------------------------
+    def _notify(self, text: str, timeout_ms: int = 4000):
+        """Toast queue: at most 3 messages, shown one after another
+        (v2 kept only the latest and silently dropped the rest)."""
+        if self._closing:
+            return
+        self._toast_queue.append((text, timeout_ms))
+        # Max 3 toasts total, counting the one currently showing.
+        limit = 2 if self._toast_showing else 3
+        while len(self._toast_queue) > limit:
+            self._toast_queue.pop(0)
+        debug_log(text)
+        self._show_next_toast()
+
+    def _show_next_toast(self):
+        if self._toast_showing or not self._toast_queue or self._closing:
+            return
+        text, timeout_ms = self._toast_queue.pop(0)
+        self._toast_showing = True
+        self.statusBar().showMessage(text, timeout_ms)
+        self.toast_label.setText(text)
+        self._toast_timer.start(timeout_ms)
+
+    def _on_toast_timeout(self):
+        self._toast_showing = False
+        self.toast_label.setText("")
+        self._show_next_toast()
+
+    def _open_in_explorer(self, path: Path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _sync_header_check(self, table):
+        """Tri-state col-0 header: all checked / none / partial."""
+        header_item = table.horizontalHeaderItem(0)
+        if header_item is None:
+            return
+        checks = []
+        for row in range(table.rowCount()):
+            if table.isRowHidden(row):
+                continue
+            item = table.item(row, 0)
+            if item is not None and item.flags() & Qt.ItemIsUserCheckable:
+                checks.append(item.checkState() == Qt.Checked)
+        if not checks or not any(checks):
+            state = Qt.Unchecked
+        elif all(checks):
+            state = Qt.Checked
+        else:
+            state = Qt.PartiallyChecked
+        if header_item.checkState() != state:
+            header_item.setCheckState(state)
+
+    def _update_summary(self):
+        self._sync_header_check(self.queue_table)
+        self._sync_header_check(self.remote_table)
+        online = sum(1 for s in self.device_status.values() if "在线" in s)
+        selected = len(self.selected_devices())
+        active = sum(1 for i in self.local_files if i.status != "done")
+        checked = sum(1 for i in self.local_files if i.checked)
+        self.summary_label.setText(
+            f"局域网 Android ↔ Windows · 已选 {selected} 台设备 · 在线 {online} 台 · "
+            f"远程 {len(self.remote_files)} 项 · 队列 {active} 项")
+        self.device_summary_label.setText(f"已选 {selected} 台 · 在线 {online} 台 · 可多选发送")
+        counts = {"pending": 0, "uploading": 0, "failed": 0, "attention": 0,
+                  "paused": 0}
+        for item in self.local_files:
+            if item.status in counts:
+                counts[item.status] += 1
+        self.queue_summary_label.setText(
+            f"已勾选 {checked} 个文件 · 待发送 {counts['pending']} · 上传中 {counts['uploading']} · "
+            f"已暂停 {counts['paused']} · 失败 {counts['failed']} · 待确认 {counts['attention']}")
+
+    def _update_empty_states(self):
+        self.queue_empty_label.setVisible(len(self.local_files) == 0)
+        self.remote_empty_label.setVisible(
+            bool(self.active_device_id) and len(self.remote_files) == 0)
+        self.device_empty_label.setVisible(len(self.devices) == 0)
+
+    # ------------------------------------------------------------------
+    # Row painting: checked rows get ROW_SELECTED across the whole row.
+    # ------------------------------------------------------------------
+    def _paint_row_checked(self, table, row: int, checked: bool):
+        brush = QBrush(self._row_selected_color) if checked else QBrush()
+        for col in range(table.columnCount()):
+            item = table.item(row, col)
+            if item is not None:
+                item.setBackground(brush)
+
+    def _repaint_checked_rows(self):
+        for item in self.local_files:
+            row = self._queue_row_for_id(item.id)
+            if row is not None:
+                self._paint_row_checked(self.queue_table, row, item.checked)
+        for row in range(self.remote_table.rowCount()):
+            name_item = self.remote_table.item(row, 1)
+            if name_item:
+                self._paint_row_checked(
+                    self.remote_table, row,
+                    bool(self.file_checked.get(name_item.text(), False)))
+
+    def _repaint_queue_checked_rows(self):
+        for item in self.local_files:
+            row = self._queue_row_for_id(item.id)
+            if row is not None:
+                self._paint_row_checked(self.queue_table, row, item.checked)
+
+    def _repaint_remote_checked_rows(self):
+        for row in range(self.remote_table.rowCount()):
+            name_item = self.remote_table.item(row, 1)
+            if name_item:
+                self._paint_row_checked(
+                    self.remote_table, row,
+                    bool(self.file_checked.get(name_item.text(), False)))
+
+    # ------------------------------------------------------------------
+    # Overall progress (status bar): total x/y, speed, ETA.
+    # ------------------------------------------------------------------
+    def _reset_overall(self):
+        self._task_bytes.clear()
+        self._overall = {"total_bytes": 0, "task_count": 0, "done_count": 0,
+                         "active": 0, "started_at": 0.0}
+
+    def _update_overall_status(self, current_speed: float = 0.0):
+        total = self._overall["total_bytes"]
+        if total <= 0 and self._overall["task_count"] == 0:
+            self.statusBar().showMessage("就绪")
+            return
+        done = sum(self._task_bytes.values())
+        elapsed = max(time.monotonic() - self._overall["started_at"], 0.001) \
+            if self._overall["started_at"] else 0.001
+        speed = done / elapsed if done else current_speed
+        remaining = total - done
+        eta = format_eta(remaining / speed if speed > 0 and remaining > 0 else 0)
+        self.statusBar().showMessage(
+            f"总计 {self._overall['done_count']}/{self._overall['task_count']} · "
+            f"{format_size(done)}/{format_size(total)} · {format_speed(speed)} · 剩余{eta}")
+
+    # ------------------------------------------------------------------
+    # Drag & drop — Qt native, no WndProc, worker-thread expansion.
+    # Folders keep their structure via remote_rel_path.
+    # ------------------------------------------------------------------
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent):
+        paths = []
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local:
+                paths.append(Path(local))
+        event.acceptProposedAction()
+        if paths:
+            threading.Thread(target=self._expand_dropped_paths, args=(paths,),
+                             daemon=True).start()
+
+    def _collect_entries(self, paths: List[Path]) -> List[Tuple[Path, str]]:
+        """(local path, remote relative path) pairs. A dropped folder
+        expands to its files with paths relative to that folder, so
+        the folder structure survives the upload instead of being
+        flattened (v2 flattened everything to bare filenames)."""
+        entries: List[Tuple[Path, str]] = []
+        for path in paths:
+            try:
+                if path.is_file():
+                    entries.append((path, path.name))
+                elif path.is_dir():
+                    for root, dirs, names in os.walk(path, followlinks=False):
+                        dirs[:] = [d for d in dirs
+                                   if not (Path(root) / d).is_symlink()]
+                        for name in names:
+                            child = Path(root) / name
+                            entries.append((child, child.relative_to(path).as_posix()))
+                            if len(entries) >= MAX_DROP_FILES:
+                                break
+                        if len(entries) >= MAX_DROP_FILES:
+                            break
+            except Exception as exc:
+                debug_log(f"处理拖拽路径出错: {path} {exc}")
+        return entries
+
+    def _expand_dropped_paths(self, paths: List[Path]):
+        entries = self._collect_entries(paths)
+        if len(entries) >= MAX_DROP_FILES:
+            self.bridge.invoke.emit(
+                lambda: self._notify(f"拖入文件过多，仅加入前 {MAX_DROP_FILES} 个", 6000))
+        if entries:
+            self.bridge.invoke.emit(lambda e=entries: self.add_file_entries(e))
+        else:
+            self.bridge.invoke.emit(
+                lambda: self._notify("拖入的文件夹为空或无法读取，没有加入任何文件", 5000))
+
+    def _expand_folder(self, folder: Path):
+        entries = self._collect_entries([folder])
+        if entries:
+            self.bridge.invoke.emit(lambda e=entries: self.add_file_entries(e))
+        else:
+            self.bridge.invoke.emit(
+                lambda: self._notify("选择的文件夹为空或无法读取，没有加入任何文件", 5000))
+
+    # ------------------------------------------------------------------
+    # Devices — custom setItemWidget rows. QCheckBox.toggled is the
+    # sole check entry; row clicks toggle the checkbox (see
+    # _DeviceRowWidget); there is no itemClicked activation any more.
+    # ------------------------------------------------------------------
+    def _rebuild_device_list(self):
+        checked_before = dict(self.device_checked)
+        active_before = self.active_device_id
+        with self._signals_blocked(self.device_list):
+            self.device_list.clear()
+            self.device_widgets.clear()
+            for device in self.devices:
+                if not device.enabled:
+                    self.device_status[device.id] = "● 已停用"
+                item = QListWidgetItem()
+                item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                item.setData(Qt.UserRole, device.id)
+                item.setSizeHint(QSize(0, 64))
+                self.device_list.addItem(item)
+                checkbox = QCheckBox()
+                checkbox.setChecked(checked_before.get(device.id, False))
+                checkbox.toggled.connect(
+                    lambda checked, did=device.id: self._on_device_toggled(did, checked))
+                name_label = QLabel(device.display_name)
+                name_label.setStyleSheet("font-weight: bold;")
+                addr_label = QLabel(f"{device.host} : {device.port}")
+                addr_label.setObjectName("cardTitle")
+                status_label = QLabel(self.device_status.get(device.id, "● 未连接"))
+                text_col = QVBoxLayout()
+                text_col.setContentsMargins(0, 0, 0, 0)
+                text_col.setSpacing(1)
+                text_col.addWidget(name_label)
+                text_col.addWidget(addr_label)
+                text_col.addWidget(status_label)
+                row_layout = QHBoxLayout()
+                row_layout.setContentsMargins(4, 4, 4, 4)
+                row_layout.addWidget(checkbox)
+                row_layout.addLayout(text_col, 1)
+                row_widget = _DeviceRowWidget(checkbox)
+                row_widget.setLayout(row_layout)
+                self.device_list.setItemWidget(item, row_widget)
+                self.device_widgets[device.id] = {
+                    "item": item, "widget": row_widget, "checkbox": checkbox,
+                    "name_label": name_label, "addr_label": addr_label,
+                    "status_label": status_label}
+                self.device_checked[device.id] = checked_before.get(device.id, False)
+                if self.device_checked[device.id]:
+                    item.setBackground(QBrush(self._row_selected_color))
+        # Restore the active device if it still exists and is checked;
+        # otherwise fall back to the first checked device, else none.
+        if active_before and active_before in self.device_checked \
+                and self.device_checked.get(active_before):
+            self.active_device_id = active_before
+        elif any(self.device_checked.values()):
+            self.active_device_id = next(
+                d.id for d in self.devices if self.device_checked.get(d.id))
+        else:
+            self.active_device_id = None
+        self._refresh_active_label()
+        self._update_empty_states()
+
+    def _refresh_active_label(self):
+        if not self.active_device_id:
+            self.active_device_label.setText("未选择设备")
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        self.active_device_label.setText(
+            f"当前：{device.display_name}" if device else "未选择设备")
+
+    def _set_device_checked(self, device_id: str, value: bool):
+        """Programmatic check change (probe auto-check, select-all,
+        rebuild restore): updates the model without emitting toggled."""
+        self.device_checked[device_id] = bool(value)
+        entry = self.device_widgets.get(device_id)
+        if entry:
+            with self._signals_blocked(entry["checkbox"]):
+                entry["checkbox"].setChecked(bool(value))
+            entry["item"].setBackground(
+                QBrush(self._row_selected_color) if value else QBrush())
+
+    def _on_device_toggled(self, device_id: str, checked: bool):
+        # Sole check entry point.
+        self.device_checked[device_id] = bool(checked)
+        entry = self.device_widgets.get(device_id)
+        if entry:
+            entry["item"].setBackground(
+                QBrush(self._row_selected_color) if checked else QBrush())
+        if checked:
+            device = next((d for d in self.devices if d.id == device_id), None)
+            if device:
+                self._set_active_device(device)
+        elif self.active_device_id == device_id:
+            remaining = self.selected_devices()
+            if remaining:
+                self._set_active_device(remaining[0])
+            else:
+                self.active_device_id = None
+                self._refresh_active_label()
+                self._clear_remote_files()
+        self._update_summary()
+
+    def _set_device_status(self, device_id: str, status: str):
+        self.device_status[device_id] = status
+        entry = self.device_widgets.get(device_id)
+        if entry:
+            entry["status_label"].setText(status)
+        self._update_summary()
+
+    def _set_active_device(self, device: Device):
+        self.active_device_id = device.id
+        self._refresh_active_label()
+        # v4: restore the device's last remote directory; a device
+        # with no remembered directory starts at the root.
+        last = getattr(device, "last_remote_dir", "") or ""
+        if last.startswith(REMOTE_ROOT):
+            self._navigate_remote_dir(last)
+        else:
+            if self.current_remote_dir != REMOTE_ROOT:
+                self.current_remote_dir = REMOTE_ROOT
+                self._update_breadcrumb()
+            self.refresh_active_device()
+
+    def selected_devices(self) -> List[Device]:
+        return [d for d in self.devices
+                if d.enabled and self.device_checked.get(d.id, False)]
+
+    def select_all_devices(self, value: bool):
+        for device in self.devices:
+            self._set_device_checked(device.id, value and device.enabled)
+        selected = self.selected_devices()
+        if selected:
+            self._set_active_device(selected[0])
+        else:
+            self.active_device_id = None
+            self._refresh_active_label()
+            self._clear_remote_files()
+        self._update_summary()
+
+    def scan_all_devices(self):
+        if self._closing:
+            return
+        if not self.devices:
+            self.statusBar().showMessage("没有设备。点击“+”创建设备。")
+            return
+        self.statusBar().showMessage("正在并行检测设备……")
+        for device in self.devices:
+            if not device.enabled:
+                self._set_device_status(device.id, "● 已停用")
+                continue
+            if device.id in self._probing:
+                continue  # re-entrancy guard: already probing this device
+            self._probing.add(device.id)
+            self._set_device_status(device.id, "● 连接中…")
+            threading.Thread(target=self._probe_device, args=(device,),
+                             daemon=True).start()
+
+    def _probe_device(self, device: Device):
+        started = time.perf_counter()
+        conn = self.connections.get(device.id)
+        try:
+            conn.connect()
+            elapsed = (time.perf_counter() - started) * 1000
+            self.bridge.invoke.emit(
+                lambda d=device, e=elapsed: self._on_probe_ok(d, e))
+        except Exception as exc:
+            debug_log(f"设备 {device.id} 探测失败: {exc}")
+            conn.close()
+            self.bridge.invoke.emit(
+                lambda did=device.id: self._set_device_status(did, "● 离线"))
+        finally:
+            self._probing.discard(device.id)
+
+    def _on_probe_ok(self, device: Device, elapsed_ms: float):
+        debug_log(f"设备 {device.id} 在线，探测耗时 {elapsed_ms:.0f} ms")
+        self._set_device_status(device.id, "● 在线")
+        self._maybe_update_device_name(device)
+        # Auto-activate only once, at startup. If the user has already
+        # unchecked everything, do not re-check a device for them.
+        if not self._auto_activated_done and self.active_device_id is None:
+            self._auto_activated_done = True
+            self._set_device_checked(device.id, True)
+            self._set_active_device(device)
+        self._update_summary()
+
+    def _maybe_update_device_name(self, device: Device):
+        if device.name:
+            return
+        conn = self.connections.get(device.id)
+        text = f"{conn.server_banner} {conn.system_name}".lower()
+        for hint in DEVICE_NAME_HINTS:
+            if hint in text:
+                device.name = f"{hint.strip().title()} {device.host_suffix}"
+                entry = self.device_widgets.get(device.id)
+                if entry:
+                    entry["name_label"].setText(device.display_name)
+                self._save_timer.start(500)
+                debug_log(f"自动识别设备名称: {device.name}")
+                break
+
+    def _auto_refresh_tick(self):
+        if self._closing or not self.isVisible():
+            return
+        for device in self.devices:
+            if not device.enabled:
+                continue
+            conn = self.connections.get(device.id)
+            if conn.is_busy:
+                continue
+            threading.Thread(target=self._auto_refresh_single, args=(device,),
+                             daemon=True).start()
+
+    def _auto_refresh_single(self, device: Device):
+        conn = self.connections.get(device.id)
+        if conn.is_busy:
+            return
+        try:
+            conn.ensure_connected()
+            self.bridge.invoke.emit(
+                lambda did=device.id: self._set_device_status(did, "● 在线"))
+        except Exception:
+            conn.close()
+            self.bridge.invoke.emit(
+                lambda did=device.id: self._set_device_status(did, "● 离线"))
+
+    def _device_context_menu(self, pos):
+        item = self.device_list.itemAt(pos)
+        if not item:
+            return
+        device = next((d for d in self.devices
+                       if d.id == item.data(Qt.UserRole)), None)
+        if not device:
+            return
+        menu = QMenu(self)
+        menu.addAction("设为当前设备", lambda: self._set_active_device(device))
+        menu.addAction("编辑设备", lambda: self._device_dialog(device))
+        menu.addAction("查看历史", lambda: self.show_history(device.id))
+        menu.exec(self.device_list.mapToGlobal(pos))
+
+    def _device_dialog(self, device: Optional[Device]):
+        dlg = DeviceDialog(self, device, self.config_manager.current_prefix_presets)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        new_device = dlg.build_device()
+        if device is None:
+            self.devices.append(new_device)
+        if new_device.prefix not in self.config_manager.current_prefix_presets:
+            self.config_manager.current_prefix_presets.append(new_device.prefix)
+        self._save_config_now()
+        self.connections.update_devices(self.devices)
+        # Preserve checks + active across the rebuild (P0-4); do not
+        # force a rescan — the 30 s auto-refresh / user scan covers it.
+        self._rebuild_device_list()
+        self._update_summary()
+
+    # ------------------------------------------------------------------
+    # LAN scan (v4) — finds FTP servers on the local /24. The dialog
+    # owns the worker thread; results arrive via its signals, so this
+    # side always runs on the GUI thread.
+    # ------------------------------------------------------------------
+    def _load_lan_scan(self):
+        """(scan_fn, default_prefix), or (None, fallback prefix) when
+        the core module has not landed yet — never crash the UI."""
+        try:
+            from ..lan_scan import default_prefix_for_local_ip, scan_lan_ftp
+        except ImportError:
+            return None, "192.168.101."
+        try:
+            prefix = default_prefix_for_local_ip()
+        except Exception:
+            prefix = "192.168.101."
+        return scan_lan_ftp, prefix
+
+    def _open_lan_scan(self):
+        if self._lan_scan_dialog is not None:
+            self._lan_scan_dialog.show()
+            self._lan_scan_dialog.raise_()
+            self._lan_scan_dialog.activateWindow()
+            return
+        scan_fn, prefix = self._load_lan_scan()
+        if scan_fn is None:
+            QMessageBox.warning(
+                self, "局域网扫描不可用", "核心模块 lan_scan 未提供，无法扫描局域网。")
+            return
+        dlg = LanScanDialog(self, prefix, scan_fn,
+                            self._on_lan_found, self._on_lan_scan_finished)
+        self._lan_scan_dialog = dlg
+        dlg.finished.connect(lambda _r: setattr(self, "_lan_scan_dialog", None))
+        dlg.show()
+        dlg.start()
+
+    def _on_lan_found(self, server, prefix: str):
+        """One confirmed FTP server (GUI thread). Dedupe by
+        host:port — an existing device is marked online, a new one
+        is added immediately with name "FTP <host>"."""
+        host = str(getattr(server, "host", "") or "")
+        try:
+            port = int(getattr(server, "port", 2121) or 2121)
+        except (TypeError, ValueError):
+            port = 2121
+        if not host:
+            return
+        for device in self.devices:
+            if device.host == host and device.port == port:
+                if device.enabled:
+                    self._set_device_status(device.id, "● 在线")
+                return
+        # Suffix must be a plain 0–255 octet (Device validates it):
+        # for a /24 scan it is the last octet of the scanned prefix;
+        # otherwise derive the prefix from the host itself.
+        suffix = host.rsplit(".", 1)[-1] if "." in host else ""
+        if not host.startswith(prefix or "") or not suffix.isdigit():
+            prefix = host.rsplit(".", 1)[0] + "." if "." in host else prefix
+            suffix = host.rsplit(".", 1)[-1] if "." in host else ""
+        if not suffix.isdigit():
+            debug_log(f"局域网扫描：跳过无法解析的地址 {host}")
+            return
+        try:
+            device = Device(id="device_" + uuid.uuid4().hex[:10],
+                            host_suffix=suffix, name=f"FTP {host}",
+                            prefix=prefix, port=port, enabled=True)
+        except ValueError as exc:
+            debug_log(f"局域网扫描：跳过无效设备 {host}:{port}: {exc}")
+            return
+        self.devices.append(device)
+        self.device_status[device.id] = "● 在线"
+        self.connections.update_devices(self.devices)
+        self._rebuild_device_list()
+        self._update_summary()
+
+    def _on_lan_scan_finished(self, count: int, cancelled: bool):
+        # Save the (possibly grown) device list, then report.
+        self._save_config_now()
+        if cancelled:
+            self._notify(f"扫描已取消，已发现 {count} 台 FTP 设备")
+        else:
+            self._notify(f"发现 {count} 台 FTP 设备")
+
+    # ------------------------------------------------------------------
+    # Remote files + folder navigation
+    # ------------------------------------------------------------------
+    def _remote_full_path(self, name: str) -> str:
+        return self.current_remote_dir.rstrip("/") + "/" + name
+
+    def _remote_rel_dir(self) -> str:
+        """Current remote directory, relative to REMOTE_ROOT
+        ("" at the root, e.g. "docs" one level down)."""
+        return self.current_remote_dir[len(REMOTE_ROOT):].strip("/")
+
+    def _update_breadcrumb(self):
+        while self.breadcrumb_layout.count():
+            child = self.breadcrumb_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        root = REMOTE_ROOT.rstrip("/")
+        rel = self.current_remote_dir[len(REMOTE_ROOT):].strip("/")
+        segments = [s for s in rel.split("/") if s] if rel else []
+        root_btn = QPushButton("windows_ftp")
+        root_btn.setFlat(True)
+        root_btn.clicked.connect(lambda: self._navigate_remote_dir(REMOTE_ROOT))
+        self.breadcrumb_layout.addWidget(root_btn)
+        prefix = REMOTE_ROOT
+        for seg in segments:
+            self.breadcrumb_layout.addWidget(QLabel("/"))
+            prefix = prefix.rstrip("/") + "/" + seg + "/"
+            btn = QPushButton(seg)
+            btn.setFlat(True)
+            btn.clicked.connect(
+                lambda checked=False, p=prefix: self._navigate_remote_dir(p))
+            self.breadcrumb_layout.addWidget(btn)
+        self.breadcrumb_layout.addStretch()
+        self.remote_path_label.setText(f"远程目录：{self.current_remote_dir}")
+        self.back_btn.setEnabled(self.current_remote_dir.rstrip("/") != root)
+
+    def _go_remote_parent(self):
+        if self.current_remote_dir.rstrip("/") == REMOTE_ROOT.rstrip("/"):
+            return
+        parent = self.current_remote_dir.rstrip("/").rsplit("/", 1)[0] + "/"
+        if not parent.startswith(REMOTE_ROOT):
+            parent = REMOTE_ROOT
+        self._navigate_remote_dir(parent)
+
+    def _navigate_remote_dir(self, remote_dir: str):
+        if not remote_dir.startswith(REMOTE_ROOT):
+            remote_dir = REMOTE_ROOT
+        if not remote_dir.endswith("/"):
+            remote_dir += "/"
+        self.current_remote_dir = remote_dir
+        self._update_breadcrumb()
+        # v4: remember where this device was, so switching back
+        # returns to the same folder. Debounced save, like the theme.
+        device = next((d for d in self.devices
+                       if d.id == self.active_device_id), None)
+        if device is not None:
+            setattr(device, "last_remote_dir", remote_dir)
+            self._save_timer.start(500)
+        self.refresh_active_device()
+
+    def _clear_remote_files(self):
+        self.remote_files.clear()
+        self.file_checked.clear()
+        self.remote_table.setRowCount(0)
+        self._update_summary()
+        self._update_empty_states()
+
+    def refresh_active_device(self):
+        if not self.active_device_id:
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        conn = self.connections.get(device.id)
+        if conn.is_busy:
+            self._notify("设备正在传输，稍后再刷新")
+            return
+        self._refresh_active_label()
+        self.statusBar().showMessage(f"正在读取 {device.display_name} 的远程目录……")
+        remote_dir = self.current_remote_dir
+        threading.Thread(target=self._list_remote_worker,
+                         args=(device, remote_dir), daemon=True).start()
+
+    def _list_remote_files(self, conn, remote_dir: str) -> List[RemoteFile]:
+        """list_files(remote_dir) when the core supports it, else the
+        old root-only list_files(). Stale-core fallback, not a crash."""
+        try:
+            return conn.list_files(remote_dir)
+        except TypeError:
+            return conn.list_files()
+
+    def _list_remote_worker(self, device: Device, remote_dir: str):
+        try:
+            conn = self.connections.get(device.id)
+            started = time.perf_counter()
+            files = self._list_remote_files(conn, remote_dir)
+            elapsed = (time.perf_counter() - started) * 1000
+            self.bridge.invoke.emit(
+                lambda f=files, d=device, e=elapsed, rd=remote_dir:
+                    self._display_remote_files(f, d, e, rd))
+        except Exception as exc:
+            debug_log(f"列出远程文件失败: {exc!r}")
+            self.bridge.invoke.emit(
+                lambda ex=exc, did=device.id, rd=remote_dir:
+                    self._on_remote_list_failed(ex, did, rd))
+
+    def _on_remote_list_failed(self, exc: Exception, device_id: str,
+                               remote_dir: str):
+        """A remote listing failed (runs on the UI thread).
+
+        v4: if the failed directory is a remembered last directory
+        (e.g. deleted on the phone), forget it and fall back to the
+        root once instead of leaving the user staring at an error.
+        """
+        self.statusBar().showMessage(f"读取失败：{compact_error(exc)}")
+        self._set_device_status(device_id, "● 离线")
+        if remote_dir != REMOTE_ROOT:
+            device = next((d for d in self.devices if d.id == device_id), None)
+            if device is not None and \
+                    getattr(device, "last_remote_dir", "") == remote_dir:
+                setattr(device, "last_remote_dir", "")
+            self._notify(f"上次目录 {remote_dir} 不可用，已回到根目录", 5000)
+            self._navigate_remote_dir(REMOTE_ROOT)
+
+    def _display_remote_files(self, files, device: Device, elapsed_ms: float,
+                              remote_dir: Optional[str] = None):
+        if remote_dir is None:
+            remote_dir = self.current_remote_dir
+        if remote_dir != self.current_remote_dir:
+            return  # stale response for a directory we already left
+        old_checked = dict(self.file_checked)
+        self.remote_files = files
+        # Preserve checks across refreshes, restored by filename.
+        # Folders are included: checking a folder selects it for a
+        # whole-folder download.
+        self.file_checked = {f.name: old_checked.get(f.name, False)
+                             for f in files}
+        self._rebuild_remote_table()
+        self.statusBar().showMessage(
+            f"{device.display_name} · {len(files)} 个项目 · {elapsed_ms:.0f} ms")
+        self._set_device_status(device.id, "● 在线")
+        self._update_summary()
+        self._update_empty_states()
+
+    def _rebuild_remote_table(self):
+        with self._signals_blocked(self.remote_table):
+            self.remote_table.setRowCount(0)
+            for f in self.remote_files:
+                row = self.remote_table.rowCount()
+                self.remote_table.insertRow(row)
+                # Folders are checkable too: checking one selects it
+                # for a whole-folder download (right-click / 取回).
+                check = QTableWidgetItem()
+                check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled
+                               | Qt.ItemIsSelectable)
+                check.setCheckState(
+                    Qt.Checked if self.file_checked.get(f.name) else Qt.Unchecked)
+                typ = "文件夹" if f.is_dir else get_file_type(f.name)
+                self.remote_table.setItem(row, 0, check)
+                name_item = QTableWidgetItem(f.name)
+                name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                name_item.setData(Qt.UserRole, f.name)
+                name_item.setToolTip(f.name)
+                name_item.setIcon(self._file_icon(f.name, f.is_dir))
+                self.remote_table.setItem(row, 1, name_item)
+                size_item = QTableWidgetItem(format_size(f.size) if not f.is_dir else "")
+                size_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.remote_table.setItem(row, 2, size_item)
+                mod_item = QTableWidgetItem(format_remote_time(f.modified))
+                mod_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.remote_table.setItem(row, 3, mod_item)
+                type_item = QTableWidgetItem(typ)
+                type_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.remote_table.setItem(row, 4, type_item)
+                if self.file_checked.get(f.name):
+                    self._paint_row_checked(self.remote_table, row, True)
+        self._apply_remote_filter()
+        self._update_breadcrumb()
+
+    def _remote_row_for_name(self, name: str) -> Optional[int]:
+        for row in range(self.remote_table.rowCount()):
+            name_item = self.remote_table.item(row, 1)
+            if name_item and name_item.text() == name:
+                return row
+        return None
+
+    def _set_remote_row_checked(self, name: str, value: bool):
+        """Check/uncheck exactly one remote row, no table rebuild."""
+        row = self._remote_row_for_name(name)
+        if row is None:
+            return
+        check = self.remote_table.item(row, 0)
+        if check is None or not (check.flags() & Qt.ItemIsUserCheckable):
+            return
+        with self._signals_blocked(self.remote_table):
+            check.setCheckState(Qt.Checked if value else Qt.Unchecked)
+        self.file_checked[name] = value
+        self._paint_row_checked(self.remote_table, row, value)
+
+    def _apply_remote_filter(self):
+        query = self.search_entry.text().strip().lower()
+        for row in range(self.remote_table.rowCount()):
+            name_item = self.remote_table.item(row, 1)
+            name = name_item.text().lower() if name_item else ""
+            self.remote_table.setRowHidden(row, bool(query and query not in name))
+
+    def _on_remote_header_clicked(self, col: int):
+        if col == 0:
+            # Header select-all: check all visible rows, or uncheck all
+            # if every visible row is already checked.
+            visible = [r for r in range(self.remote_table.rowCount())
+                       if not self.remote_table.isRowHidden(r)
+                       and self.remote_table.item(r, 0) is not None
+                       and self.remote_table.item(r, 0).flags() & Qt.ItemIsUserCheckable]
+            all_checked = visible and all(
+                self.remote_table.item(r, 0).checkState() == Qt.Checked for r in visible)
+            self._set_all_visible_checked(self.remote_table, not all_checked)
+            return
+        keys = {1: "name", 2: "size", 3: "modified", 4: "type"}
+        key = keys.get(col, "name")
+        if getattr(self, "_remote_sort_key", None) == key:
+            self._remote_sort_reverse = not self._remote_sort_reverse
+        else:
+            self._remote_sort_key = key
+            self._remote_sort_reverse = False
+        self.remote_table.horizontalHeader().setSortIndicator(
+            col, Qt.DescendingOrder if self._remote_sort_reverse else Qt.AscendingOrder)
+
+        def sort_key(f):
+            if key == "name":
+                return f.name.lower()
+            if key == "size":
+                return f.size
+            if key == "modified":
+                # MLSD "modify" is YYYYMMDDHHMMSS: lexicographic order
+                # is chronological; LIST fallback is "" — tie-break by name.
+                return (f.modified or "", f.name.lower())
+            if key == "type":
+                return get_file_type(f.name)
+            return f.name.lower()
+
+        self.remote_files.sort(key=sort_key, reverse=self._remote_sort_reverse)
+        self._rebuild_remote_table()
+
+    def _on_remote_checked(self, item: QTableWidgetItem):
+        if item.column() != 0:
+            return
+        row = item.row()
+        name_item = self.remote_table.item(row, 1)
+        if name_item:
+            checked = item.checkState() == Qt.Checked
+            self.file_checked[name_item.text()] = checked
+            self._paint_row_checked(self.remote_table, row, checked)
+            self._update_summary()
+
+    def _on_remote_cell_clicked(self, row: int, col: int):
+        if col == 0:
+            return  # Qt already toggled the checkbox
+        check = self.remote_table.item(row, 0)
+        if check is not None and check.flags() & Qt.ItemIsUserCheckable:
+            check.setCheckState(
+                Qt.Unchecked if check.checkState() == Qt.Checked else Qt.Checked)
+
+    def _on_remote_double_clicked(self, row: int, col: int):
+        name_item = self.remote_table.item(row, 1)
+        if not name_item:
+            return
+        name = name_item.text()
+        entry = next((x for x in self.remote_files if x.name == name), None)
+        if entry is None:
+            return
+        # Double-click fires two cellClicked first (net-zero toggle for
+        # files); do NOT toggle again here.
+        if entry.is_dir:
+            self._navigate_remote_dir(self._remote_full_path(name) + "/")
+        else:
+            self.download_specific_file(name)
+
+    def _remote_context_menu(self, pos):
+        item = self.remote_table.itemAt(pos)
+        if not item:
+            return
+        name_item = self.remote_table.item(item.row(), 1)
+        if not name_item:
+            return
+        name = name_item.text()
+        entry = next((x for x in self.remote_files if x.name == name), None)
+        if entry is None:
+            return
+        menu = QMenu(self)
+        if entry.is_dir:
+            menu.addAction("下载文件夹", lambda: self.download_specific_file(name))
+            menu.addAction("删除文件夹", lambda: self._delete_remote_entry(name, True))
+        else:
+            menu.addAction("下载", lambda: self.download_specific_file(name))
+            menu.addAction("删除", lambda: self._delete_remote_entry(name, False))
+            menu.addAction("复制远程路径",
+                           lambda: self._copy_remote_path(name))
+        menu.addAction("重命名", lambda: self._rename_remote_entry(name))
+        menu.addAction("全选", lambda: self.set_all_files(True))
+        menu.addAction("全不选", lambda: self.set_all_files(False))
+        menu.exec(self.remote_table.mapToGlobal(pos))
+
+    def _rename_remote_entry(self, name: str):
+        """v4: rename a remote file or folder. The engine validates
+        and does the FTP work in a worker thread; the result comes
+        back via _on_remote_operation("rename", ...)."""
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "重命名", "新名称：", QLineEdit.Normal, name)
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or "/" in new_name or "\\" in new_name \
+                or new_name in (".", ".."):
+            QMessageBox.warning(self, "名称无效",
+                                "名称不能为空，也不能包含 / 或 \\。")
+            return
+        if new_name == name:
+            return
+        renamer = getattr(self.engine, "rename_remote", None)
+        if not callable(renamer):
+            QMessageBox.warning(self, "重命名不可用", "当前核心暂不支持重命名。")
+            return
+        try:
+            renamer(device, self._remote_full_path(name), new_name)
+        except ValueError as exc:
+            QMessageBox.warning(self, "名称无效", str(exc))
+
+    def _copy_remote_path(self, name: str):
+        QApplication.clipboard().setText(self._remote_full_path(name))
+        self._notify(f"已复制远程路径：{self._remote_full_path(name)}")
+
+    def set_all_files(self, value: bool):
+        # Only visible (not search-hidden) rows.
+        self._set_all_visible_checked(self.remote_table, value)
+
+    def selected_remote_files(self) -> List[RemoteFile]:
+        return [f for f in self.remote_files
+                if not f.is_dir and self.file_checked.get(f.name, False)]
+
+    def selected_remote_entries(self) -> List[RemoteFile]:
+        """Checked files AND folders (for whole-folder download)."""
+        return [f for f in self.remote_files if self.file_checked.get(f.name, False)]
+
+    def download_specific_file(self, name: str):
+        entry = next((x for x in self.remote_files if x.name == name), None)
+        if not entry:
+            return
+        self._set_remote_row_checked(name, True)
+        self.download_selected()
+
+    def download_selected(self):
+        if not self.active_device_id:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        entries = self.selected_remote_entries()
+        if not entries:
+            QMessageBox.warning(self, "没有选择文件", "请先勾选要取回的文件或文件夹。")
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        # Pass the entries as listed by the core: each carries
+        # rel_path (relative to REMOTE_ROOT, e.g. "docs/a.jpg"), which
+        # enqueue_downloads() uses for the remote path and the local
+        # destination — copying them would lose rel_path and break
+        # downloads from a subdirectory.
+        if self._overall["active"] == 0:
+            self._reset_overall()
+        total = self.engine.enqueue_downloads(list(entries), device)
+        self._overall["task_count"] += total
+        extra = "（文件夹内容在后台展开入队）" if any(e.is_dir for e in entries) else ""
+        self._notify(f"已加入 {total} 个下载任务{extra}")
+
+    # -- remote create / delete (worker thread, UI never blocks) ---------
+    def _create_remote_folder(self):
+        if not self.active_device_id:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        name, ok = QInputDialog.getText(self, "新建文件夹", "文件夹名称：")
+        if not ok:
+            return
+        name = name.strip()
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
+            QMessageBox.warning(self, "名称无效",
+                                "文件夹名称不能为空，也不能包含 / 或 \\。")
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        # Engine API (v3 core): create_remote_folder(device, name)
+        # takes the path relative to REMOTE_ROOT and runs in a worker
+        # thread; the result comes back via on_remote_operation.
+        rel_dir = self._remote_rel_dir()
+        rel_name = f"{rel_dir}/{name}" if rel_dir else name
+        creator = getattr(self.engine, "create_remote_folder", None)
+        if callable(creator):
+            creator(device, rel_name)
+        else:  # pragma: no cover - stale core fallback
+            threading.Thread(target=self._create_remote_folder_worker,
+                             args=(device, self._remote_full_path(name), name),
+                             daemon=True).start()
+
+    def _create_remote_folder_worker(self, device: Device, path: str, name: str):
+        """Stale-core fallback: raw FTP MKD (no engine reporting)."""
+        conn = self.connections.get(device.id)
+        try:
+            conn.ensure_connected()
+            assert conn.ftp is not None
+            conn.ftp.mkd(path)
+            self.bridge.invoke.emit(
+                lambda: (self._notify(f"已创建文件夹：{name}"),
+                         self.refresh_active_device()))
+        except Exception as exc:
+            debug_log(f"创建远程文件夹失败: {exc!r}")
+            self.bridge.invoke.emit(
+                lambda ex=exc: QMessageBox.critical(
+                    self, "创建文件夹失败",
+                    f"服务器返回：\n{ex}"))
+
+    def _delete_remote_entry(self, name: str, is_dir: bool):
+        kind = "文件夹" if is_dir else "文件"
+        hint = "\n只能删除空文件夹，非空文件夹会被服务器拒绝。" if is_dir else ""
+        if QMessageBox.question(
+                self, "删除远程" + kind,
+                f"确定删除远程{kind}“{name}”吗？此操作不可恢复。{hint}") != QMessageBox.Yes:
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        entry = next((x for x in self.remote_files if x.name == name), None)
+        if entry is None:
+            entry = RemoteFile(name, 0, "", is_dir)
+        # Engine API (v3 core): delete_remote_files(device, [RemoteFile])
+        # runs in a worker thread; each result comes back via
+        # on_remote_operation. The entry carries rel_path, which the
+        # engine uses as the path relative to REMOTE_ROOT.
+        deleter = getattr(self.engine, "delete_remote_files", None)
+        if callable(deleter):
+            deleter(device, [entry])
+        else:  # pragma: no cover - stale core fallback
+            threading.Thread(target=self._delete_remote_worker,
+                             args=(device, self._remote_full_path(name), name,
+                                   is_dir), daemon=True).start()
+
+    def _delete_remote_worker(self, device: Device, path: str, name: str, is_dir: bool):
+        """Stale-core fallback: raw FTP DELE / RMD (no engine reporting)."""
+        conn = self.connections.get(device.id)
+        try:
+            conn.ensure_connected()
+            assert conn.ftp is not None
+            if is_dir:
+                conn.ftp.rmd(path)
+            else:
+                conn.ftp.delete(path)
+            self.bridge.invoke.emit(
+                lambda: (self._notify(f"已删除：{name}"),
+                         self.refresh_active_device()))
+        except Exception as exc:
+            # Show the server's own error verbatim (e.g. non-empty dir).
+            debug_log(f"删除远程失败: {exc!r}")
+            self.bridge.invoke.emit(
+                lambda ex=exc: QMessageBox.critical(
+                    self, "删除失败", f"服务器返回：\n{ex}"))
+
+    def _on_remote_operation(self, kind: str, device_id: str, target: str,
+                             ok: bool, error: str):
+        """Engine callback (v3 core, already on the UI thread):
+        delete / create_folder / expand / rename results."""
+        if ok:
+            if kind == "delete":
+                self._notify(f"已删除：{target}")
+            elif kind == "create_folder":
+                self._notify(f"已创建文件夹：{target}")
+            elif kind == "expand":
+                self._notify(f"已展开远程文件夹：{target}")
+            elif kind == "rename":
+                self._notify(f"已重命名：{target}")
+            else:
+                self._notify(f"操作完成：{target}")
+            if device_id == self.active_device_id and kind in (
+                    "delete", "create_folder", "rename"):
+                self.refresh_active_device()
+            return
+        # Failure: show the server's own error verbatim (e.g. a
+        # non-empty folder refused by RMD) — never a generic message.
+        title = {"delete": "删除失败", "create_folder": "创建文件夹失败",
+                 "expand": "展开远程文件夹失败",
+                 "rename": "重命名失败"}.get(kind, "远程操作失败")
+        QMessageBox.critical(self, title, f"服务器返回：\n{error or target}")
+
+    # ------------------------------------------------------------------
+    # Local queue
+    # ------------------------------------------------------------------
+    def add_local_files(self):
+        # QFileDialog — native, parented, multi-select. This replaces
+        # v1's ctypes OPENFILENAMEW (hwndOwner=None, dialog could open
+        # behind the main window and look unresponsive).
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择要发送到设备的文件", self._last_dir,
+            "所有文件 (*.*);;图片 (*.jpg *.jpeg *.png *.webp);;"
+            "视频 (*.mp4 *.mkv *.mov *.avi);;文档 (*.txt *.pdf *.doc *.docx)")
+        if files:
+            self._last_dir = str(Path(files[0]).parent)
+            self.add_files_to_queue([Path(f) for f in files])
+
+    def add_local_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择要发送的文件夹", self._last_dir)
+        if not folder:
+            return
+        self._last_dir = folder
+        threading.Thread(target=self._expand_folder, args=(Path(folder),),
+                         daemon=True).start()
+
+    def add_files_to_queue(self, paths: List[Path]):
+        self.add_file_entries([(p, p.name) for p in paths])
+
+    def add_file_entries(self, entries: List[Tuple[Path, str]]):
+        """entries: (local path, remote relative path)."""
+        existing = {normalise_path_key(item.path) for item in self.local_files}
+        added = skipped = failed = 0
+        for path, rel in entries:
+            key = normalise_path_key(str(path))
+            if key in existing:
+                skipped += 1
+                continue
+            try:
+                size = path.stat().st_size
+            except Exception as exc:
+                debug_log(f"无法获取文件大小: {path} {exc}")
+                failed += 1
+                continue
+            item = LocalFileItem(id=uuid.uuid4().hex, path=str(path),
+                                 size=size, checked=True)
+            _set_rel(item, rel)
+            self.local_files.append(item)
+            existing.add(key)
+            self._insert_queue_row(item)
+            added += 1
+        if added:
+            self._notify(f"已添加 {added} 个文件到待发送队列")
+        elif skipped or failed:
+            self._notify(
+                f"没有新文件加入（已在队列中 {skipped} 个，无法读取 {failed} 个）", 5000)
+        self._update_summary()
+        self._update_empty_states()
+
+    def _insert_queue_row(self, item: LocalFileItem):
+        with self._signals_blocked(self.queue_table):
+            row = self.queue_table.rowCount()
+            self.queue_table.insertRow(row)
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled
+                           | Qt.ItemIsSelectable)
+            check.setCheckState(Qt.Checked if item.checked else Qt.Unchecked)
+            self.queue_table.setItem(row, 0, check)
+            name_item = QTableWidgetItem(_rel_display(item))
+            name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            name_item.setToolTip(item.path)
+            name_item.setData(Qt.UserRole, item.id)
+            name_item.setIcon(self._file_icon(
+                _rel_display(item), False, item.path))
+            self.queue_table.setItem(row, 1, name_item)
+            size_item = QTableWidgetItem(format_size(item.size))
+            size_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            size_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.queue_table.setItem(row, 2, size_item)
+            for col in (3, 4, 5):
+                cell = QTableWidgetItem("")
+                cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.queue_table.setItem(row, col, cell)
+            self._refresh_queue_row(item)
+
+    def _rebuild_queue_table(self):
+        with self._signals_blocked(self.queue_table):
+            self.queue_table.setRowCount(0)
+            for item in self.local_files:
+                self._insert_queue_row(item)
+        self._apply_queue_filter()
+
+    def _queue_row_for_id(self, item_id: str) -> Optional[int]:
+        for row in range(self.queue_table.rowCount()):
+            name_item = self.queue_table.item(row, 1)
+            if name_item and name_item.data(Qt.UserRole) == item_id:
+                return row
+        return None
+
+    def _refresh_queue_row(self, item: LocalFileItem):
+        """Update ONE row in place — never rebuild the table for a
+        progress tick (v1 rebuilt the whole table every 120 ms)."""
+        row = self._queue_row_for_id(item.id)
+        if row is None:
+            return
+        with self._signals_blocked(self.queue_table):
+            name_item = self.queue_table.item(row, 1)
+            if name_item:
+                name_item.setText(_rel_display(item))
+                name_item.setToolTip(item.path)
+            status_item = self.queue_table.item(row, 3)
+            if status_item:
+                status_item.setText(STATUS_TEXT.get(item.status, item.status))
+            progress_item = self.queue_table.item(row, 4)
+            if progress_item:
+                if item.status == "uploading" and item.size > 0:
+                    progress_item.setText(
+                        f"{format_percent(item.transferred, item.size):.0f}%")
+                elif item.status == "paused":
+                    # v4: keep the resume offset visible next to the
+                    # "已暂停" status: "12.5 MB/100 MB".
+                    progress_item.setText(
+                        f"{format_size(item.transferred)}/{format_size(item.size)}")
+                elif item.status == "done":
+                    progress_item.setText("100%")
+                else:
+                    progress_item.setText("")
+            error_item = self.queue_table.item(row, 5)
+            if error_item:
+                # Short cell text, FULL text in the tooltip (v1 clipped it
+                # with no way to see the rest).
+                error_item.setText(
+                    display_error(compact_error(Exception(item.error))
+                                  if item.error else "", item.error)
+                    if item.error else "")
+                error_item.setToolTip(item.error)
+            check_item = self.queue_table.item(row, 0)
+            if check_item:
+                check_item.setCheckState(
+                    Qt.Checked if item.checked else Qt.Unchecked)
+            self._paint_row_checked(self.queue_table, row, item.checked)
+
+    def _apply_queue_filter(self):
+        query = self.queue_search_entry.text().strip().lower()
+        for row in range(self.queue_table.rowCount()):
+            name_item = self.queue_table.item(row, 1)
+            name = name_item.text().lower() if name_item else ""
+            self.queue_table.setRowHidden(row, bool(query and query not in name))
+
+    def _on_queue_checked(self, item: QTableWidgetItem):
+        if item.column() != 0:
+            return
+        row = item.row()
+        name_item = self.queue_table.item(row, 1)
+        if not name_item:
+            return
+        target = self._find_local(name_item.data(Qt.UserRole))
+        if target:
+            target.checked = item.checkState() == Qt.Checked
+            self._paint_row_checked(self.queue_table, row, target.checked)
+            self._update_summary()
+
+    def _on_queue_cell_clicked(self, row: int, col: int):
+        if col == 0:
+            return  # Qt already toggled the checkbox
+        check = self.queue_table.item(row, 0)
+        if check is not None and check.flags() & Qt.ItemIsUserCheckable:
+            check.setCheckState(
+                Qt.Unchecked if check.checkState() == Qt.Checked else Qt.Checked)
+
+    def _on_queue_header_clicked(self, col: int):
+        if col != 0:
+            return
+        visible = [r for r in range(self.queue_table.rowCount())
+                   if not self.queue_table.isRowHidden(r)]
+        all_checked = visible and all(
+            self.queue_table.item(r, 0) is not None
+            and self.queue_table.item(r, 0).checkState() == Qt.Checked
+            for r in visible)
+        self._set_all_visible_checked(self.queue_table, not all_checked)
+
+    def set_all_queue_checked(self, value: bool):
+        self._set_all_visible_checked(self.queue_table, value)
+
+    def _on_queue_double_clicked(self, row: int, col: int):
+        name_item = self.queue_table.item(row, 1)
+        if not name_item:
+            return
+        item = self._find_local(name_item.data(Qt.UserRole))
+        if not item:
+            return
+        # Two cellClicked events already fired (net-zero toggle); do
+        # NOT toggle again here.
+        if col == 5 and item.error:
+            show_error_details(self, "传输错误详情",
+                               compact_error(Exception(item.error)), item.error)
+        else:
+            self._open_in_explorer(Path(item.path).parent)
+
+    def _queue_context_menu(self, pos):
+        item = self.queue_table.itemAt(pos)
+        if not item:
+            return
+        name_item = self.queue_table.item(item.row(), 1)
+        if not name_item:
+            return
+        item_id = name_item.data(Qt.UserRole)
+        target = self._find_local(item_id)
+        menu = QMenu(self)
+        # v4 pause / resume: only when the engine supports it, and
+        # only the action that makes sense for this item's tasks.
+        if target is not None and callable(
+                getattr(self.engine, "pause_task", None)) and callable(
+                getattr(self.engine, "resume_task", None)):
+            tasks = self._item_engine_tasks(target)
+            if any(getattr(t, "paused", False) for t in tasks):
+                menu.addAction("继续", lambda: self._resume_local_file(item_id))
+            elif any(t.status in ("等待", "传输中", "重试中") for t in tasks):
+                menu.addAction("暂停", lambda: self._pause_local_file(item_id))
+        menu.addAction("移除", lambda: self.remove_specific_local_file(item_id))
+        menu.addAction("打开文件位置",
+                       lambda: self._open_in_explorer(
+                           Path(next(x.path for x in self.local_files if x.id == item_id)).parent))
+        if target is not None and target.status == "done":
+            menu.addAction("重新发送", lambda: self.retry_specific_local_file(item_id))
+        else:
+            menu.addAction("重试失败项", lambda: self.retry_specific_local_file(item_id))
+        menu.addAction("选择所有失败项", self.select_all_failed_local_files)
+        menu.exec(self.queue_table.mapToGlobal(pos))
+
+    # ------------------------------------------------------------------
+    # Pause / resume (v4) — the engine keeps the same task object and
+    # task.transferred as the resume offset; the UI only flips the
+    # row to "paused" / back to "pending" (progress callbacks flip it
+    # to "uploading" again once bytes flow).
+    # ------------------------------------------------------------------
+    def _item_engine_tasks(self, item: LocalFileItem) -> List[TransferTask]:
+        tasks = []
+        for task_id in item.task_ids:
+            task = self.engine.tasks.get(task_id)
+            if task is not None:
+                tasks.append(task)
+        return tasks
+
+    def _pause_local_file(self, item_id: str):
+        item = self._find_local(item_id)
+        if not item:
+            return
+        pauser = getattr(self.engine, "pause_task", None)
+        if not callable(pauser):
+            self._notify("当前核心暂不支持暂停")
+            return
+        paused = 0
+        for task in self._item_engine_tasks(item):
+            try:
+                if pauser(task.task_id):
+                    paused += 1
+            except Exception as exc:
+                debug_log(f"暂停任务失败: {exc!r}")
+        if paused:
+            # A queued task gets no engine callback (the worker just
+            # skips it), so the row is flipped here; a running task
+            # also reports back via _on_task_finished.
+            item.status = "paused"
+            self._refresh_queue_row(item)
+            self._update_summary()
+            self._notify(f"已暂停 {paused} 个任务")
+
+    def _resume_local_file(self, item_id: str):
+        item = self._find_local(item_id)
+        if not item:
+            return
+        resumer = getattr(self.engine, "resume_task", None)
+        if not callable(resumer):
+            self._notify("当前核心暂不支持继续")
+            return
+        resumed = 0
+        for task in self._item_engine_tasks(item):
+            if not getattr(task, "paused", False):
+                continue
+            try:
+                if resumer(task.task_id):
+                    resumed += 1
+            except Exception as exc:
+                debug_log(f"继续任务失败: {exc!r}")
+        if resumed:
+            item.status = "pending"
+            self._refresh_queue_row(item)
+            self._update_summary()
+            self._notify(f"已继续 {resumed} 个任务")
+
+    def _pause_all_tasks(self):
+        pauser = getattr(self.engine, "pause_all", None)
+        if not callable(pauser):
+            self._notify("当前核心暂不支持暂停")
+            return
+        try:
+            count = pauser()
+        except Exception as exc:
+            debug_log(f"全部暂停失败: {exc!r}")
+            return
+        if not isinstance(count, int):
+            count = 1 if count else 0
+        for item in self.local_files:
+            if any(getattr(t, "paused", False)
+                   for t in self._item_engine_tasks(item)):
+                item.status = "paused"
+                self._refresh_queue_row(item)
+        self._update_summary()
+        self._notify(f"已暂停 {count} 个任务" if count else "没有可暂停的任务")
+
+    def _resume_all_tasks(self):
+        resumer = getattr(self.engine, "resume_all", None)
+        if not callable(resumer):
+            self._notify("当前核心暂不支持继续")
+            return
+        try:
+            count = resumer()
+        except Exception as exc:
+            debug_log(f"全部继续失败: {exc!r}")
+            return
+        if not isinstance(count, int):
+            count = 1 if count else 0
+        for item in self.local_files:
+            if item.status == "paused":
+                item.status = "pending"
+                self._refresh_queue_row(item)
+        self._update_summary()
+        self._notify(f"已继续 {count} 个任务" if count else "没有已暂停的任务")
+
+    def _find_local(self, item_id: str) -> Optional[LocalFileItem]:
+        return next((x for x in self.local_files if x.id == item_id), None)
+
+    def remove_specific_local_file(self, item_id: str):
+        item = self._find_local(item_id)
+        if not item:
+            return
+        if item.status == "uploading":
+            if QMessageBox.question(self, "取消并移除",
+                                    "该文件正在上传。是否取消当前传输并移除队列项？") != QMessageBox.Yes:
+                return
+        for task_id in item.task_ids:
+            self.engine.cancel_task(task_id)
+        self.local_files = [x for x in self.local_files if x.id != item_id]
+        self._rebuild_queue_table()
+        self._update_summary()
+        self._update_empty_states()
+
+    def remove_selected_local_files(self):
+        items = [x for x in self.local_files if x.checked]
+        if not items:
+            self._notify("没有勾选要移除的队列项")
+            return
+        uploading = [x for x in items if x.status == "uploading"]
+        removable = [x for x in items if x.status != "uploading"]
+        if QMessageBox.question(
+                self, "移除队列项",
+                f"确定移除已勾选的 {len(items)} 个队列项吗？") != QMessageBox.Yes:
+            return
+        if uploading:
+            # Uploading items need their own, explicit confirm.
+            if QMessageBox.question(
+                    self, "正在上传",
+                    f"其中 {len(uploading)} 个正在上传，移除会取消当前传输。继续吗？") != QMessageBox.Yes:
+                items = removable  # keep the uploading ones, remove the rest
+            else:
+                items = uploading + removable
+        for item in items:
+            for task_id in item.task_ids:
+                self.engine.cancel_task(task_id)
+        ids = {x.id for x in items}
+        self.local_files = [x for x in self.local_files if x.id not in ids]
+        self._rebuild_queue_table()
+        self._update_summary()
+        self._update_empty_states()
+
+    def retry_specific_local_file(self, item_id: str):
+        item = self._find_local(item_id)
+        if not item or item.status not in ("failed", "canceled", "attention", "done"):
+            return
+        if item.status == "attention":
+            if QMessageBox.question(
+                    self, "确认重试",
+                    "该项目的上传结果未获服务器确认。您已确认远程目录中不存在该文件或文件不完整吗？继续将再次上传。") != QMessageBox.Yes:
+                return
+        # "done" here is the resend path: a finished file can be sent again.
+        item.status = "pending"; item.error = ""; item.transferred = 0
+        item.checked = True
+        self._refresh_queue_row(item)
+        self._update_summary()
+
+    def retry_failed_local_files(self):
+        for item in self.local_files:
+            if item.status == "failed":
+                item.status = "pending"; item.error = ""; item.checked = True
+                self._refresh_queue_row(item)
+        self._update_summary()
+
+    def select_all_failed_local_files(self):
+        for item in self.local_files:
+            if item.status == "failed":
+                item.checked = True
+        self._rebuild_queue_table()
+        self._update_summary()
+
+    def clear_completed_local_files(self):
+        self.local_files = [x for x in self.local_files
+                            if x.status not in ("done", "failed", "attention", "canceled", "skipped")]
+        self._rebuild_queue_table()
+        self._update_summary()
+        self._update_empty_states()
+
+    def clear_queue(self):
+        if QMessageBox.question(self, "清空队列",
+                                "确定要清空所有传输队列吗？正在传输的项目也会被取消。") != QMessageBox.Yes:
+            return
+        for item in self.local_files:
+            for task_id in item.task_ids:
+                self.engine.cancel_task(task_id)
+        self.local_files.clear()
+        self._rebuild_queue_table()
+        self._update_summary()
+        self._update_empty_states()
+
+    def selected_local_items(self) -> List[LocalFileItem]:
+        # "done" is included: a finished file can be resent by
+        # checking it again and pressing Send.
+        return [x for x in self.local_files
+                if x.checked and x.status in ("pending", "failed", "canceled", "done")]
+
+    # ------------------------------------------------------------------
+    # Transfer (UI side) — engine does the work, these are callbacks
+    # ------------------------------------------------------------------
+    def upload_from_queue(self):
+        devices = self.selected_devices()
+        if not devices:
+            QMessageBox.warning(self, "没有选择设备", "请先勾选至少一个目标设备。")
+            return
+        items = self.selected_local_items()
+        if not items:
+            QMessageBox.warning(self, "没有选择文件", "请勾选待发送队列中的文件。")
+            return
+        online = [d for d in devices if "在线" in self.device_status.get(d.id, "")]
+        if not online:
+            QMessageBox.warning(self, "没有在线设备", "当前选择的设备没有可用 FTP 连接，请先点“扫描设备”。")
+            return
+        if self._overall["active"] == 0:
+            self._reset_overall()
+        total = self.engine.enqueue_uploads(items, online)
+        self._overall["task_count"] += total
+        for item in items:
+            self._refresh_queue_row(item)
+        self._notify(f"已加入 {total} 个上传任务（每个任务仅提交一次）")
+        self._update_summary()
+
+    def _on_task_started(self, task: TransferTask):
+        self.transfer_label.setText(f"开始 {task.device_name} · {Path(task.local_path).name}")
+        self.progress.setValue(0)
+        if self._overall["started_at"] == 0.0:
+            self._overall["started_at"] = time.monotonic()
+        self._overall["active"] += 1
+        self._running_task_ids.add(task.task_id)
+        # v4: a resumed task re-emits started for the SAME task id —
+        # count its bytes once, not once per resume.
+        if task.task_id not in self._counted_task_ids:
+            self._counted_task_ids.add(task.task_id)
+            self._overall["total_bytes"] += task.size
+        self._task_bytes.setdefault(task.task_id, 0)
+        # Folder downloads expand in a background thread, so tasks can
+        # start that enqueue_downloads() never counted; keep the total
+        # at least as large as started+done so "总计 x/y" never inverts.
+        started_total = self._overall["done_count"] + self._overall["active"]
+        if started_total > self._overall["task_count"]:
+            self._overall["task_count"] = started_total
+
+    def _on_task_progress(self, task: TransferTask, done: int, total: int,
+                          speed: float):
+        # v3 core signature: (task, done_bytes, total_bytes,
+        # speed_bytes_per_sec). Percent / ETA are derived here from
+        # done/total — never re-read mutable task.transferred.
+        transferred = max(0, int(done))
+        total_bytes = int(total) if total else task.size
+        percent = (transferred / total_bytes * 100.0) if total_bytes > 0 else 0.0
+        self._task_bytes[task.task_id] = transferred
+        self.progress.setValue(int(percent))
+        name = Path(task.local_path).name
+        direction = "⬆" if task.direction == "upload" else "⬇"
+        eta = format_eta((total_bytes - transferred) / speed
+                         if speed > 0 and total_bytes > 0 else 0)
+        self.transfer_label.setText(
+            f"{direction} {task.device_name} · {name} · {percent:.0f}% · "
+            f"{format_size(transferred)}/{format_size(total_bytes)} · "
+            f"{format_speed(speed)} · 剩余{eta}")
+        self._update_overall_status(speed)
+        if task.local_file_id:
+            item = self._find_local(task.local_file_id)
+            if item:
+                item.transferred = transferred
+                # v4: a progress tick racing a pause must not flip the
+                # row back to "uploading" after the user paused it.
+                item.status = "paused" if getattr(task, "paused", False) \
+                    else "uploading"
+                self._refresh_queue_row(item)
+
+    def _on_task_finished(self, task: TransferTask):
+        # v4 pause: the engine emits finished for a paused task —
+        # either it was paused between dequeue and start (never
+        # started, no active count to drop) or its running transfer
+        # was aborted for the pause (started, so drop one active).
+        # Either way the task is still alive and resumable: no done
+        # count, no history-style aggregation, no remote refresh.
+        if getattr(task, "paused", False) or task.status == "已暂停":
+            if task.task_id in self._running_task_ids:
+                self._running_task_ids.discard(task.task_id)
+                self._overall["active"] = max(0, self._overall["active"] - 1)
+            self._update_overall_status()
+            if task.local_file_id:
+                item = self._find_local(task.local_file_id)
+                if item:
+                    item.device_results[task.device_id] = "已暂停"
+                    item.status = "paused"
+                    self._refresh_queue_row(item)
+            self._update_summary()
+            return
+        # Skipped (conflict policy "skip"): status is still "完成"
+        # but task.skipped=True — show "已跳过", never as a failure
+        # and never as an ordinary completion.
+        skipped = bool(getattr(task, "skipped", False))
+        status_text = "已跳过" if skipped else {
+            "完成": "完成", "已取消": "已取消", "待确认": "待确认",
+            "跳过": "已跳过", "已跳过": "已跳过"}.get(task.status, "失败")
+        short = compact_error(Exception(task.error)) if task.error else ""
+        self.statusBar().showMessage(
+            f"{status_text}：{task.device_name} · {Path(task.local_path).name}"
+            + (f" · {short}" if short else ""), 8000)
+        self._overall["done_count"] += 1
+        self._overall["active"] = max(0, self._overall["active"] - 1)
+        self._running_task_ids.discard(task.task_id)
+        if task.status == "完成" and not skipped:
+            # A skipped file sent no bytes; counting its size would
+            # inflate the total-progress bar.
+            self._task_bytes[task.task_id] = task.size
+        self._update_overall_status()
+        if task.local_file_id:
+            item = self._find_local(task.local_file_id)
+            if item:
+                item.device_results[task.device_id] = (
+                    "已跳过" if skipped else task.status)
+                pending = [self.engine.tasks.get(tid) for tid in item.task_ids]
+                if any(t is not None and t.status == "已暂停" for t in pending):
+                    # One leg is paused and can still resume; the item
+                    # stays paused until every leg reaches a terminal
+                    # state (a later finish re-runs this aggregation).
+                    item.status = "paused"
+                elif all(t is None or t.status not in ("等待", "传输中", "重试中", "已暂停")
+                       for t in pending):
+                    statuses = set(item.device_results.values())
+                    if statuses and all(s in ("完成", "已跳过", "跳过") for s in statuses):
+                        item.status = "done" if "完成" in statuses else "skipped"
+                    elif any(s == "待确认" for s in statuses):
+                        item.status = "attention"
+                        item.error = "；".join(
+                            t.error for tid in item.task_ids
+                            if (t := self.engine.tasks.get(tid)) and t.error)
+                    elif statuses and all(s in ("失败", "已取消", "已跳过", "跳过")
+                                          for s in statuses):
+                        if statuses <= {"已跳过", "跳过"}:
+                            item.status = "skipped"
+                        else:
+                            item.status = "failed"
+                        item.error = "；".join(
+                            t.error for tid in item.task_ids
+                            if (t := self.engine.tasks.get(tid)) and t.error)
+                    else:
+                        item.status = "failed"
+                        item.error = "部分设备传输失败"
+                    item.checked = False
+                self._refresh_queue_row(item)
+        self._update_summary()
+        # One debounced remote refresh after uploads to the active device,
+        # not one per finished task (v1 refreshed on every task).
+        if task.direction == "upload" and task.device_id == self.active_device_id:
+            if not self._remote_refresh_timer.isActive():
+                self._remote_refresh_timer.start(800)
+
+    # ------------------------------------------------------------------
+    # Menus, dialogs, history
+    # ------------------------------------------------------------------
+    def _show_main_menu(self):
+        menu = QMenu(self)
+        menu.addAction("管理 IP 前缀套餐", self.manage_prefix_presets)
+        menu.addAction("传输历史记录", lambda: self.show_history(None))
+        menu.addAction("运行性能设置", self.show_runtime_settings_dialog)
+        menu.addSeparator()
+        menu.addAction("取消当前传输", self.engine.cancel_all)
+        menu.addAction("清空传输队列", self.clear_queue)
+        menu.addAction("清空已完成队列", self.clear_completed_local_files)
+        menu.addAction("重试失败队列", self.retry_failed_local_files)
+        menu.addSeparator()
+        menu.addAction("设备全选", lambda: self.select_all_devices(True))
+        menu.addAction("设备全不选", lambda: self.select_all_devices(False))
+        menu.addAction("打开诊断日志目录", lambda: self._open_in_explorer(self.data_dir / "logs"))
+        menu.exec(self.menu_btn.mapToGlobal(self.menu_btn.rect().bottomLeft()))
+
+    def manage_prefix_presets(self):
+        dlg = PrefixDialog(self, self.config_manager.current_prefix_presets)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.config_manager.current_prefix_presets = dlg.presets
+        self._save_config_now()
+
+    def show_runtime_settings_dialog(self):
+        dlg = RuntimeSettingsDialog(
+            self, self.config_manager.runtime_settings,
+            self.config_manager.interaction_settings.get("reduce_motion", False),
+            self._conflict_policy)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        validated = self.config_manager._validated_runtime_settings(dlg.values())
+        self.config_manager.interaction_settings = {"reduce_motion": dlg.reduce_motion()}
+        self._apply_runtime_settings(validated)
+        self._apply_conflict_policy(dlg.conflict_policy())
+        self._save_config_now()
+        self.statusBar().showMessage(
+            f"运行性能设置已保存；冲突策略：{CONFLICT_LABELS[self._conflict_policy]}。")
+
+    def show_history(self, device_id: Optional[str] = None):
+        # v3 core: get_*() raises TimeoutError / RuntimeError when the
+        # history file failed to load or loading timed out — never
+        # assume it returns a list.
+        try:
+            if device_id:
+                records = self.history_manager.get_records_by_device(device_id)
+                title = f"设备：{next((d.display_name for d in self.devices if d.id == device_id), device_id)} 的历史"
+            else:
+                records = self.history_manager.get_all_records()
+                title = "全部设备传输历史"
+        except (TimeoutError, RuntimeError) as exc:
+            QMessageBox.warning(
+                self, "历史记录不可用",
+                f"历史记录加载失败，无法显示：\n{exc}\n\n稍后可再试一次。")
+            return
+        dlg = HistoryDialog(self, title, records,
+                            on_clear=self.history_manager.clear_all)
+        dlg.exec()
+
+    # ------------------------------------------------------------------
+    def closeEvent(self, event):
+        self._closing = True
+        for timer in (self._auto_refresh_timer, self._save_timer,
+                      self._remote_refresh_timer, self._search_timer,
+                      self._queue_search_timer, self._toast_timer):
+            timer.stop()
+        try:
+            self._settings.setValue("geometry", self.saveGeometry())
+            self._settings.setValue("windowState", self.saveState())
+        except Exception as exc:
+            debug_log(f"保存窗口状态失败: {exc!r}")
+        self.engine.shutdown()
+        self._save_config_now()
+        try:
+            shutil.rmtree(self._icon_probe_dir, ignore_errors=True)
+        except Exception:
+            pass
+        try:
+            self.history_manager.close()
+        except Exception:
+            pass
+        self.connections.close_all()
+        event.accept()
