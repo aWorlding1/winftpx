@@ -208,6 +208,11 @@ class _DeviceRowWidget(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self, config_manager: ConfigManager, data_dir: Path):
         super().__init__()
+        # v8 C-S9: startup measurement only — log how long the heavy
+        # init steps take, no behaviour change. (Core-side conclusion
+        # is the same: measure first, optimise only if a step is
+        # actually slow.)
+        _startup_t0 = time.monotonic()
         self.config_manager = config_manager
         self.data_dir = Path(data_dir)
         self.devices: List[Device] = config_manager.load()
@@ -367,6 +372,26 @@ class MainWindow(QMainWindow):
         self._remote_batch: Optional[dict] = None
         # v7 C-S3: remote file-type filter key ("all" = no filter).
         self._remote_type_filter = "all"
+        # v8 A-U2: re-entrancy guard for the upload/download entry
+        # points — a second click landing inside the thumbnail-stop
+        # event pump must not enqueue the same batch twice.
+        self._enqueue_busy = False
+        # v8 B-M4: device-list filter text (name / note / group).
+        self._device_filter_text = ""
+        # v8 B-M5: (host, port) pairs known before the current scan,
+        # and device ids this scan discovered (session only).
+        self._scan_known_keys: set = set()
+        self._scan_new_device_ids: set = set()
+        # v8 B-M8: only offer the backup restore once per session.
+        self._backup_restore_offered = False
+        # v8 C-S1: when each task was paused (monotonic-ish wall
+        # time) — a paused task whose server temp is about to expire
+        # gets a "断点将失效" marker and a warning before resume.
+        self._paused_since: Dict[str, float] = {}
+        # v8 C-S3: cached folder sizes for the checked-total label
+        # (key: rel path) + whether a sizing worker is running.
+        self._checked_folder_sizes: Dict[str, tuple] = {}
+        self._checked_total_busy = False
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -394,6 +419,7 @@ class MainWindow(QMainWindow):
         LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
 
         self._build_ui()
+        _t_ui = time.monotonic()
         self._apply_theme(config_manager.theme_dark, save=False)
         geometry = self._settings.value("geometry")
         if geometry is not None:
@@ -406,6 +432,7 @@ class MainWindow(QMainWindow):
         # v5 M2: restore the persisted queue (pending + paused tasks)
         # before the first summary/empty-state update.
         self._restore_queue_from_disk()
+        _t_queue = time.monotonic()
         # v5 M10: apply the persisted global speed limit.
         self._apply_speed_limit(self._speed_limit_kbps())
         # v5 S7: apply the persisted retry policy the same way.
@@ -417,12 +444,22 @@ class MainWindow(QMainWindow):
         self._apply_follow_system_theme()
         self._update_summary()
         self._update_empty_states()
+        # v8 C-S9: startup timings (measure only).
+        debug_log(
+            f"启动耗时：建 UI {(_t_ui - _startup_t0) * 1000:.0f} ms，"
+            f"设备列表+队列恢复 {(_t_queue - _t_ui) * 1000:.0f} ms，"
+            f"总计 {(time.monotonic() - _startup_t0) * 1000:.0f} ms")
 
         if config_manager.load_warning:
             QMessageBox.warning(self, "配置恢复", config_manager.load_warning)
         self._setup_tray()
         QTimer.singleShot(300, self.scan_all_devices)
         self._auto_refresh_timer.start(30000)
+        # v8 B-M8: offer a backup restore AFTER the window is shown
+        # (never a modal during construction — offscreen smoke tests
+        # would hang on it). Only fires when the main config file
+        # could not be read and a usable backup exists.
+        QTimer.singleShot(0, self._maybe_offer_config_backup_restore)
 
     def _setup_tray(self):
         """v6 M10: system-tray icon for completion notifications.
@@ -456,6 +493,23 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 debug_log(f"托盘通知失败: {exc!r}")
         self._notify(text, 6000)
+
+    def _completion_sound_enabled(self) -> bool:
+        """v8 C-S5: settings["completion_sound"], default off."""
+        try:
+            return bool(self.config_manager.settings.get(
+                "completion_sound", False))
+        except Exception:
+            return False
+
+    def _play_completion_sound(self):
+        """One short beep. Split out so tests can spy on the trigger
+        — the VM can verify the trigger fires, not the sound itself
+        (that needs real Windows speakers)."""
+        try:
+            QApplication.beep()
+        except Exception as exc:
+            debug_log(f"提示音失败: {exc!r}")
 
     # ------------------------------------------------------------------
     # Signals-blocking helper (nesting-safe: only the outermost call
@@ -527,6 +581,12 @@ class MainWindow(QMainWindow):
         self.device_summary_label = QLabel("可勾选多个目标设备")
         self.device_summary_label.setObjectName("cardTitle")
         dl.addWidget(self.device_summary_label)
+        # v8 B-M4: filter the device list by name / note / group.
+        # Filtering never changes checks or the active device.
+        self.device_search_entry = QLineEdit()
+        self.device_search_entry.setPlaceholderText("搜索设备（名称/备注/分组）…")
+        self.device_search_entry.textChanged.connect(self._on_device_search_changed)
+        dl.addWidget(self.device_search_entry)
         dact = QHBoxLayout()
         for text, fn in [("全选", lambda: self.select_all_devices(True)),
                          ("清空", lambda: self.select_all_devices(False)),
@@ -624,6 +684,13 @@ class MainWindow(QMainWindow):
         self.queue_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_table.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_table.installEventFilter(self)
+        # v8 C-S4: drag rows to reorder the queue (same move_task
+        # contract as the menu/shortcuts; Tk does not get this).
+        self.queue_table.setDragEnabled(True)
+        self.queue_table.setAcceptDrops(True)
+        self.queue_table.setDragDropMode(QAbstractItemView.InternalMove)
+        self.queue_table.setDefaultDropAction(Qt.MoveAction)
+        self.queue_table.model().rowsMoved.connect(self._on_queue_rows_moved)
         ql.addWidget(self.queue_table, 1)
         splitter.addWidget(queue_card)
 
@@ -659,6 +726,11 @@ class MainWindow(QMainWindow):
         self.free_space_label = QLabel(self._free_space_text)
         self.free_space_label.setObjectName("cardTitle")
         rctx.addWidget(self.free_space_label)
+        # v8 C-S3: total size of the checked remote entries (folders
+        # measured with folder_size; "正在统计…" while a worker runs).
+        self.checked_total_label = QLabel("")
+        self.checked_total_label.setObjectName("cardTitle")
+        rctx.addWidget(self.checked_total_label)
         rctx.addStretch()
         rctx.addWidget(QLabel("搜索"))
         self.search_entry = QLineEdit()
@@ -915,7 +987,12 @@ class MainWindow(QMainWindow):
         self._apply_theme(not self.config_manager.theme_dark, save=True)
         self._notify("已切换为" + ("深色模式" if self.config_manager.theme_dark else "浅色模式"))
 
-    def _save_config_now(self):
+    def _save_config_now(self) -> bool:
+        """Save config + queue. Returns False when the config save
+        was refused (v8 U-P2-2: the R7 corrupt-guard) — callers that
+        show a "saved" message must check this instead of assuming
+        success. The queue save still runs either way."""
+        saved = True
         try:
             self.config_manager.settings["last_dir"] = self._last_dir
             self.config_manager.settings["last_download_dir"] = \
@@ -927,6 +1004,7 @@ class MainWindow(QMainWindow):
             self.config_manager.settings["conflict_policy"] = self._conflict_policy
             self.config_manager.save(self.devices)
         except Exception as exc:
+            saved = False
             debug_log(f"配置保存失败: {exc!r}")
         # v5 M2: persist the queue (pending + paused tasks) alongside
         # the config.
@@ -934,6 +1012,68 @@ class MainWindow(QMainWindow):
             self.engine.save_queue_to_disk()
         except Exception as exc:
             debug_log(f"队列落盘失败: {exc!r}")
+        return saved
+
+    def _find_usable_backup(self) -> Optional[Path]:
+        """v8 B-M8 fallback: the newest parseable devices.json.bak.N
+        next to the config file (bak.1 is the newest rotation slot).
+        Prefers the core's ConfigManager.find_usable_backup() when
+        it has landed."""
+        fn = getattr(self.config_manager, "find_usable_backup", None)
+        if callable(fn):
+            try:
+                found = fn()
+            except Exception as exc:
+                debug_log(f"查找配置备份失败: {exc!r}")
+                found = None
+            if found is not None:
+                return Path(found)
+        try:
+            base = Path(self.config_manager.path)
+        except Exception:
+            return None
+        for n in (1, 2, 3):
+            candidate = base.with_name(f"{base.name}.bak.{n}")
+            try:
+                json.loads(candidate.read_text(encoding="utf-8"))
+                return candidate
+            except Exception:
+                continue
+        return None
+
+    def _maybe_offer_config_backup_restore(self):
+        """v8 B-M8: at startup, when the main config file could not
+        be read (load_warning) but a backup is intact, offer to
+        restore it. Runs once, only after the window is shown
+        (QTimer.singleShot(0, ...) in __init__) — never modal during
+        construction, so offscreen smoke tests are not blocked."""
+        if self._backup_restore_offered:
+            return
+        self._backup_restore_offered = True
+        if not getattr(self.config_manager, "load_warning", ""):
+            return
+        backup = self._find_usable_backup()
+        if backup is None:
+            return
+        if QMessageBox.question(
+                self, "配置文件损坏，是否用备份恢复？",
+                f"主配置文件读取失败（已按默认设置启动）：\n"
+                f"{self.config_manager.load_warning}\n\n"
+                f"发现完好的备份：{backup.name}，是否用它恢复设备列表？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        try:
+            shutil.copyfile(backup, self.config_manager.path)
+            # load() returns the device list — assign it, or the
+            # window keeps showing the defaults it started with.
+            self.devices = self.config_manager.load()
+            self.connections.update_devices(self.devices)
+            self._rebuild_device_list()
+            self._notify(f"已从备份 {backup.name} 恢复配置")
+        except Exception as exc:
+            debug_log(f"用备份恢复配置失败: {exc!r}")
+            QMessageBox.warning(self, "恢复失败", f"无法用备份恢复配置：{compact_error(exc)}")
 
     def _queue_changed(self):
         """A queue mutation: schedule the debounced save (config +
@@ -1281,6 +1421,9 @@ class MainWindow(QMainWindow):
                 self._notify_completion(
                     f"传输完成：{self._overall['done_count']} 个任务，"
                     f"共 {format_size(total)}")
+                # v8 C-S5: one beep per finished batch, when enabled.
+                if self._completion_sound_enabled():
+                    self._play_completion_sound()
             return
         done = sum(self._task_bytes.values())
         elapsed = max(time.monotonic() - self._overall["started_at"], 0.001) \
@@ -1408,6 +1551,14 @@ class MainWindow(QMainWindow):
                 if device.note:
                     name_label.setToolTip(device.note)
                 addr_label = QLabel(f"{device.host} : {device.port}")
+                # v8 B-M6: the configured IP differs from the last
+                # IP this device was seen online at — say so on the
+                # row instead of failing silently on connect.
+                last_ip = getattr(device, "last_seen_ip", "") or ""
+                if last_ip and last_ip != device.host:
+                    addr_label.setText(
+                        f"{device.host} : {device.port} · "
+                        f"IP 已变（上次 {last_ip}）")
                 addr_label.setObjectName("cardTitle")
                 if device.note:
                     addr_label.setToolTip(device.note)
@@ -1437,6 +1588,8 @@ class MainWindow(QMainWindow):
         for device in self.devices:
             if "离线" in self.device_status.get(device.id, ""):
                 self._apply_device_grey(device.id, True)
+        # v8 B-M4: a rebuild must not drop the user's filter text.
+        self._apply_device_filter()
         # Restore the active device if it still exists and is checked;
         # otherwise fall back to the first checked device, else none.
         if active_before and active_before in self.device_checked \
@@ -1449,6 +1602,29 @@ class MainWindow(QMainWindow):
             self.active_device_id = None
         self._refresh_active_label()
         self._update_empty_states()
+
+    def _on_device_search_changed(self, text: str):
+        """v8 B-M4: live device filter (name / note / group)."""
+        self._device_filter_text = str(text or "").strip().lower()
+        self._apply_device_filter()
+
+    def _apply_device_filter(self):
+        """Hide device rows that do not match the filter text.
+        Checks and the active device are never touched by filtering
+        — a hidden row stays checked and stays current."""
+        needle = self._device_filter_text
+        for device in self.devices:
+            entry = self.device_widgets.get(device.id)
+            if not entry:
+                continue
+            if not needle:
+                entry["item"].setHidden(False)
+                continue
+            haystack = " ".join([
+                device.display_name, getattr(device, "note", "") or "",
+                getattr(device, "group", "") or "", device.host,
+            ]).lower()
+            entry["item"].setHidden(needle not in haystack)
 
     def _refresh_active_label(self):
         if not self.active_device_id:
@@ -1499,6 +1675,21 @@ class MainWindow(QMainWindow):
         device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         self._save_timer.start(500)
 
+    def _mark_device_ip_seen(self, device: Device):
+        """v8 B-M6: record the IP this device was just reached at
+        (Device.last_seen_ip). Every successful contact counts as a
+        sighting — probe, 30 s auto-refresh, manual refresh/listing,
+        LAN scan — so a phone that changed Wi-Fi is noticed. The
+        field is set with setattr (and persisted by the core once it
+        owns the field); without it the row marker just stays empty.
+        """
+        try:
+            if getattr(device, "last_seen_ip", "") != device.host:
+                setattr(device, "last_seen_ip", device.host)
+                self._save_timer.start(500)
+        except Exception:
+            pass
+
     def _apply_device_grey(self, device_id: str, grey: bool):
         entry = self.device_widgets.get(device_id)
         if not entry:
@@ -1511,10 +1702,13 @@ class MainWindow(QMainWindow):
     def _device_status_label(self, device_id: str) -> str:
         """Status text for the device row — a device imported
         without a password (v7 B-M9) carries a "需补密码" marker
-        until one is filled in."""
+        until one is filled in; a device this scan just discovered
+        (v8 B-M5) carries a "新发现" marker for the session."""
         text = self.device_status.get(device_id, "● 未连接")
         if device_id in self._devices_need_password:
             text += " · 需补密码"
+        if device_id in self._scan_new_device_ids:
+            text += " · 新发现"
         return text
 
     def _set_device_status(self, device_id: str, status: str):
@@ -1618,6 +1812,8 @@ class MainWindow(QMainWindow):
         was_offline = self._device_was_offline.get(device.id, False)
         self._device_was_offline[device.id] = False
         self._mark_device_seen(device.id)
+        # v8 B-M6: a successful probe is a sighting — remember the IP.
+        self._mark_device_ip_seen(device)
         self._set_device_status(device.id, "● 在线")
         self._maybe_update_device_name(device)
         if was_offline:
@@ -1748,10 +1944,23 @@ class MainWindow(QMainWindow):
         was_offline = self._device_was_offline.get(device_id, False)
         self._set_device_status(device_id, "● 在线")
         self._mark_device_seen(device_id)
+        device = next((d for d in self.devices if d.id == device_id), None)
+        if device is not None:
+            # v8 B-M6: a successful auto-refresh is a sighting too.
+            self._mark_device_ip_seen(device)
         if was_offline:
-            device = next((d for d in self.devices if d.id == device_id), None)
             if device is not None:
                 self._maybe_auto_resume(device)
+            # v8 B-M2: a device that just came back online refreshes
+            # its remote listing when it is the current device, so a
+            # user staring at "加载失败" does not have to press F5.
+            # Other devices' listings are never touched here. If a
+            # resumed transfer already holds the connection, skip
+            # quietly — the next manual refresh picks it up.
+            if device_id == self.active_device_id:
+                conn = self.connections.get(device_id)
+                if conn is not None and not conn.is_busy:
+                    self.refresh_active_device()
 
     def _device_context_menu(self, pos):
         item = self.device_list.itemAt(pos)
@@ -1765,7 +1974,35 @@ class MainWindow(QMainWindow):
         menu.addAction("设为当前设备", lambda: self._set_active_device(device))
         menu.addAction("编辑设备", lambda: self._device_dialog(device))
         menu.addAction("查看历史", lambda: self.show_history(device.id))
+        # v8 B-M6: the configured IP differs from the last IP this
+        # device answered at — offer to switch to the last-seen IP.
+        last_ip = getattr(device, "last_seen_ip", "") or ""
+        if last_ip and last_ip != device.host:
+            menu.addAction(f"用上次在线 IP 更新（{last_ip}）",
+                           lambda: self._update_device_ip_from_last_seen(device))
         menu.exec(self.device_list.mapToGlobal(pos))
+
+    def _update_device_ip_from_last_seen(self, device: Device):
+        """v8 B-M6: switch a device's configured IP to the last IP
+        it was seen online at (same port). The marker clears itself
+        on the next rebuild because host == last_seen_ip again."""
+        last_ip = getattr(device, "last_seen_ip", "") or ""
+        if not last_ip or last_ip == device.host:
+            return
+        parts = last_ip.rsplit(".", 1)
+        if len(parts) != 2 or not parts[1].isdigit():
+            self._notify(f"上次在线 IP {last_ip} 无法解析，无法更新")
+            return
+        device.prefix = parts[0] + "."
+        device.host_suffix = parts[1]
+        self._save_config_now()
+        self.connections.update_devices(self.devices)
+        self._rebuild_device_list()
+        self._update_summary()
+        self._notify(f"{device.display_name} 的 IP 已更新为 {last_ip}")
+        if device.enabled:
+            threading.Thread(target=self._probe_device, args=(device,),
+                             daemon=True).start()
 
     def _device_dialog(self, device: Optional[Device]):
         dlg = DeviceDialog(self, device, self.config_manager.current_prefix_presets)
@@ -1823,11 +2060,17 @@ class MainWindow(QMainWindow):
                 self, "局域网扫描不可用", "核心模块 lan_scan 未提供，无法扫描局域网。")
             return
         self._lan_scan_first_found = False
+        # v8 B-M5: snapshot the library before this scan — servers
+        # not in it are "新发现" (in the dialog list and on the
+        # device row); the previous scan's marks do not carry over.
+        self._scan_known_keys = {(d.host, d.port) for d in self.devices}
+        self._scan_new_device_ids = set()
         # v6 S2: recently used scan prefixes (at most 3, newest first).
         recent = self._recent_scan_prefixes()
         dlg = LanScanDialog(self, prefix, scan_fn,
                             self._on_lan_found, self._on_lan_scan_finished,
-                            recent_prefixes=recent)
+                            recent_prefixes=recent,
+                            known_keys=self._scan_known_keys)
         self._lan_scan_dialog = dlg
         dlg.finished.connect(lambda _r: setattr(self, "_lan_scan_dialog", None))
         dlg.show()
@@ -1874,10 +2117,20 @@ class MainWindow(QMainWindow):
                          if d.host == host and d.port == port), None)
         if existing is not None:
             if existing.enabled:
+                # v8 B-S7: keep the previous last_seen for the row —
+                # "上次在线 …" is what the scan shows for a device
+                # the library already knew.
+                old_seen = existing.last_seen or ""
                 self._set_device_status(existing.id, "● 在线")
                 # v6 P2: a scan that finds an already-known device is
                 # still a sighting — update its last_seen too.
                 self._mark_device_seen(existing.id)
+                # v8 B-M6: a scan sighting is a sighting — remember
+                # the IP it answered at.
+                self._mark_device_ip_seen(existing)
+                if old_seen:
+                    self._set_device_status(
+                        existing.id, f"● 在线 · 上次在线 {old_seen}")
             target = existing
         else:
             # Suffix must be a plain 0–255 octet (Device validates it):
@@ -1899,6 +2152,11 @@ class MainWindow(QMainWindow):
                 return
             self.devices.append(device)
             self.device_status[device.id] = "● 在线"
+            # v8 B-M5: this scan just discovered this device — mark
+            # it "新发现" for the session (cleared at the next scan).
+            self._scan_new_device_ids.add(device.id)
+            self._mark_device_seen(device.id)
+            self._mark_device_ip_seen(device)
             self.connections.update_devices(self.devices)
             self._schedule_device_rebuild()
             target = device
@@ -2032,7 +2290,25 @@ class MainWindow(QMainWindow):
         try:
             conn = self.connections.get(device.id)
             started = time.perf_counter()
-            files = self._list_remote_files(conn, remote_dir)
+            # v8 B-M9: a transient failure (dropped connection /
+            # timeout) is retried once, quietly, before the user ever
+            # sees "加载失败". Busy and non-transient errors (auth,
+            # permission) are never retried.
+            files = None
+            for attempt in (1, 2):
+                try:
+                    files = self._list_remote_files(conn, remote_dir)
+                    break
+                except Exception as exc:
+                    if attempt == 1 and not self._is_busy_error(exc):
+                        category, _hint = self._classify(str(exc))
+                        if category in ("断线", "超时"):
+                            self.bridge.invoke.emit(
+                                lambda: self.statusBar().showMessage(
+                                    "正在重试…"))
+                            time.sleep(0.2)
+                            continue
+                    raise
             elapsed = (time.perf_counter() - started) * 1000
             # v6 S1: phone free space, best-effort — None means the
             # server cannot say, and the UI shows "未知", never a
@@ -2129,10 +2405,16 @@ class MainWindow(QMainWindow):
         # v5 S10: re-apply the remembered sort on every listing.
         self._sort_remote_files()
         self._rebuild_remote_table()
+        # v8 C-S3: a fresh listing invalidates the cached folder
+        # sizes used by the checked-total label.
+        self._checked_folder_sizes.clear()
+        self._update_checked_total()
         self.statusBar().showMessage(
             f"{device.display_name} · {len(files)} 个项目 · {elapsed_ms:.0f} ms")
         self._set_device_status(device.id, "● 在线")
         self._mark_device_seen(device.id)
+        # v8 B-M6: a listing that came back is a sighting too.
+        self._mark_device_ip_seen(device)
         self._update_summary()
         self._update_empty_states()
         # v5 S9: fetch thumbnails for image files in this listing.
@@ -2528,6 +2810,8 @@ class MainWindow(QMainWindow):
             self.file_checked[name_item.text()] = checked
             self._paint_row_checked(self.remote_table, row, checked)
             self._update_summary()
+            # v8 C-S3: the checked-total label follows every check.
+            self._update_checked_total()
 
     def _on_remote_cell_clicked(self, row: int, col: int):
         if col == 0:
@@ -2589,9 +2873,158 @@ class MainWindow(QMainWindow):
         menu.addAction("移动选中到文件夹…", self._move_remote_selected)
         menu.addAction("删除选中", self._delete_remote_selected)
         menu.addSeparator()
+        # v8 B-M3: clean up empty folders under the current directory.
+        menu.addAction("清理空文件夹…", self._clean_empty_remote_folders)
+        menu.addSeparator()
         menu.addAction("全选", lambda: self.set_all_files(True))
         menu.addAction("全不选", lambda: self.set_all_files(False))
         menu.exec(self.remote_table.mapToGlobal(pos))
+
+    def _find_empty_folders(self, conn, rel: str) -> List[str]:
+        """v8 B-M3: empty remote folders under ``rel`` (rel is
+        relative to REMOTE_ROOT, "" = root). Uses the core's
+        find_empty_folders() when it has landed; otherwise the same
+        answer from one list_recursive() walk. Returned paths are
+        relative to REMOTE_ROOT, deepest first.
+
+        NOTE on the definition of "empty" (v8-plan.md said
+        leaf-only, but the core that landed defines it as
+        subtree-empty — a folder counts when it holds no files
+        anywhere below it, so a chain of empty folders is reported
+        deepest-first and the UI can delete the whole chain in one
+        pass, in list order). The Qt side follows the landed core:
+        a folder that contains only empty folders is empty too, and
+        a folder holding any file — at any depth — is never listed
+        and never touched."""
+        fn = getattr(conn, "find_empty_folders", None)
+        if callable(fn):
+            return [str(p) for p in (fn(rel) or [])]
+        entries = conn.list_recursive(REMOTE_ROOT + rel)
+        dirs = set()
+        file_ancestors = set()
+        for entry in entries:
+            p = entry.rel_path or entry.name
+            full = (rel.strip("/") + "/" + p) if rel else p
+            if entry.is_dir:
+                dirs.add(full)
+            else:
+                parts = full.split("/")[:-1]
+                for i in range(1, len(parts) + 1):
+                    file_ancestors.add("/".join(parts[:i]))
+        empty = [d for d in dirs if d not in file_ancestors]
+        return sorted(empty, key=lambda d: (-d.count("/"), d.lower()))
+
+    def _clean_empty_remote_folders(self):
+        """v8 B-M3: list the empty folders under the current remote
+        directory (worker thread — list_recursive is FTP I/O), show
+        the list for confirmation, then delete them one by one. The
+        delete results reuse the v7 batch tracker, so the table
+        refreshes once and one summary toast appears at the end."""
+        if not self.active_device_id:
+            QMessageBox.warning(self, "没有当前设备", "请先选择一个在线设备。")
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        rel = self._remote_rel_dir()
+        self.statusBar().showMessage("正在查找空文件夹……")
+
+        def _run():
+            try:
+                conn = self.connections.get(device.id)
+                found = self._find_empty_folders(conn, rel)
+            except Exception as exc:
+                debug_log(f"查找空文件夹失败: {exc!r}")
+                self.bridge.invoke.emit(
+                    lambda e=exc: QMessageBox.warning(
+                        self, "查找失败", f"无法列出空文件夹：{compact_error(e)}"))
+                return
+            self.bridge.invoke.emit(
+                lambda f=found: self._confirm_clean_empty_folders(device, f))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _confirm_clean_empty_folders(self, device: Device, found: List[str]):
+        if not found:
+            self._notify("当前目录下没有空文件夹")
+            return
+        shown = "\n".join(f"· {p}" for p in found[:20])
+        if len(found) > 20:
+            shown += f"\n……等共 {len(found)} 个"
+        if QMessageBox.question(
+                self, "清理空文件夹",
+                f"以下 {len(found)} 个空文件夹将被删除，非空文件夹不会动：\n{shown}",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
+        entries = [RemoteFile(name=p.rsplit("/", 1)[-1], rel_path=p,
+                              is_dir=True) for p in found]
+        self._remote_batch = {"kind": "delete", "total": len(entries),
+                              "done": 0, "async_failed": 0, "failed": [],
+                              "device_id": device.id}
+        try:
+            self.engine.delete_remote_files(device, entries)
+        except Exception as exc:
+            self._remote_batch = None
+            QMessageBox.warning(self, "删除失败", f"无法删除空文件夹：{compact_error(exc)}")
+
+    def _update_checked_total(self):
+        """v8 C-S3: total size of the checked remote entries, shown
+        in the header label. Files sum instantly; folders use the
+        cached folder_size (filled by the download sizing worker or
+        by the worker below). While a folder size is unknown the
+        label says "正在统计…" and a worker fetches it in the
+        background — never FTP I/O on the GUI thread."""
+        checked = self._checked_remote_entries()
+        if not checked:
+            self.checked_total_label.setText("")
+            return
+        total = 0
+        truncated = False
+        missing = []
+        for entry in checked:
+            if entry.is_dir:
+                rel = entry.rel_path or entry.name
+                cached = self._checked_folder_sizes.get(rel)
+                if cached is None:
+                    missing.append(entry)
+                else:
+                    total += int(cached[0] or 0)
+                    truncated = truncated or bool(cached[1])
+            else:
+                total += int(entry.size or 0)
+        if missing:
+            self.checked_total_label.setText(
+                f"已选 {len(checked)} 项 · 正在统计…")
+            if not self._checked_total_busy:
+                self._checked_total_busy = True
+                threading.Thread(target=self._fetch_checked_folder_sizes,
+                                 args=(list(missing),), daemon=True).start()
+            return
+        text = f"已选 {len(checked)} 项 · 共 {format_size(total)}"
+        if truncated:
+            text += "（未计全）"
+        self.checked_total_label.setText(text)
+
+    def _fetch_checked_folder_sizes(self, entries):
+        try:
+            device = next(
+                (d for d in self.devices if d.id == self.active_device_id),
+                None)
+            if device is None:
+                return
+            conn = self.connections.get(device.id)
+            for entry in entries:
+                rel = entry.rel_path or entry.name
+                try:
+                    self._checked_folder_sizes[rel] = \
+                        self._remote_folder_size(conn, rel)
+                except Exception as exc:
+                    debug_log(f"统计勾选文件夹大小失败 {rel}: {exc!r}")
+                    self._checked_folder_sizes[rel] = (0, True)
+        finally:
+            self._checked_total_busy = False
+            self.bridge.invoke.emit(self._update_checked_total)
 
     def _checked_remote_entries(self) -> List[RemoteFile]:
         """Checked remote entries (files and folders)."""
@@ -2779,8 +3212,18 @@ class MainWindow(QMainWindow):
             return
         # v7 B-M2: the download target dir (remembered, or the one
         # the user just picked via "下载到…"). Defaults to LOCAL_ROOT.
-        target_dir = download_dir or self._download_dir or str(LOCAL_ROOT)
+        # v8 C-S2: a per-device remembered dir wins over the global one.
+        target_dir = download_dir or self._download_dir_for(device)
         self._download_with_folder_sizes(device, list(entries), target_dir)
+
+    def _download_dir_for(self, device: Device) -> str:
+        """v8 C-S2: per-device download dir first, then the global
+        remembered dir, then LOCAL_ROOT. Read with getattr so the
+        window also works before the core Device gains the field."""
+        per_device = getattr(device, "last_download_dir", "") or ""
+        if per_device:
+            return per_device
+        return self._download_dir or str(LOCAL_ROOT)
 
     def _download_selected_to_dir(self):
         """v7 B-M2: pick a download folder first, remember it, then
@@ -2797,6 +3240,11 @@ class MainWindow(QMainWindow):
             return
         self._download_dir = folder
         self.config_manager.settings["last_download_dir"] = folder
+        # v8 C-S2: remember it on this device too (the core persists
+        # the field once it owns it; setattr keeps it working now).
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if device is not None:
+            setattr(device, "last_download_dir", folder)
         self._save_config_now()
         self.download_selected(download_dir=folder)
 
@@ -2832,17 +3280,63 @@ class MainWindow(QMainWindow):
 
     def _enqueue_downloads(self, device, entries, download_dir):
         """enqueue_downloads() with the v7 download_dir kwarg; an
-        older core gets the plain call (files land in LOCAL_ROOT)."""
+        older core gets the plain call (files land in LOCAL_ROOT).
+        v8 U-P1-1: the engine raises ValueError when this batch plus
+        the already-pending downloads no longer fit on disk — that
+        is a user-facing "磁盘空间不足", not a crash. Catch it here
+        (the single choke point for every download enqueue) and
+        return 0."""
         try:
             return self.engine.enqueue_downloads(
                 list(entries), device, download_dir=download_dir)
+        except ValueError as exc:
+            QMessageBox.warning(self, "磁盘空间不足", str(exc))
+            return 0
         except TypeError:
             return self.engine.enqueue_downloads(list(entries), device)
+
+    def _pending_download_bytes(self, download_dir: str) -> int:
+        """v8 U-P1-1: bytes of downloads already pending (waiting /
+        transferring / retrying) into the same target directory, so
+        the pre-check sees the same total the engine will enforce.
+        Paths are compared after abspath normalisation."""
+        try:
+            target = os.path.abspath(str(download_dir or LOCAL_ROOT))
+        except Exception:
+            target = str(download_dir or LOCAL_ROOT)
+        total = 0
+        try:
+            tasks = list(self.engine.tasks.values())
+        except Exception:
+            return 0
+        for task in tasks:
+            if task.direction != "download":
+                continue
+            if task.status not in ("等待", "传输中", "重试中"):
+                continue
+            eff = getattr(task, "download_dir", "") or str(LOCAL_ROOT)
+            try:
+                eff = os.path.abspath(str(eff))
+            except Exception:
+                pass
+            if eff == target:
+                total += int(getattr(task, "size", 0) or 0)
+        return total
 
     def _download_with_folder_sizes(self, device, entries, download_dir):
         """Download entries, sizing folders first (worker thread) so
         the estimate and the disk-space check see the real total.
-        Plain files go straight through, as before."""
+        Plain files go straight through, as before.
+
+        v8 U-P1-2/U-P2-4: same re-entrancy guard as
+        upload_from_queue — a second click inside the thumbnail-stop
+        pump in _finish_download_enqueue must not start a second
+        sizing worker / enqueue. The flag is cleared in
+        _finish_download_enqueue (finally), which runs for both the
+        sync and the worker path."""
+        if self._enqueue_busy:
+            return
+        self._enqueue_busy = True
         folders = [e for e in entries if e.is_dir]
         if not folders:
             self._finish_download_enqueue(device, entries, download_dir, {})
@@ -2866,10 +3360,27 @@ class MainWindow(QMainWindow):
                 lambda: self._finish_download_enqueue(
                     device, entries, download_dir, sizes))
 
-        threading.Thread(target=_run, daemon=True).start()
+        try:
+            threading.Thread(target=_run, daemon=True).start()
+        except Exception as exc:
+            self._enqueue_busy = False
+            debug_log(f"启动文件夹大小统计失败: {exc!r}")
+            self._notify("下载失败，无法启动后台任务")
 
     def _finish_download_enqueue(self, device, entries, download_dir,
                                  folder_sizes):
+        """v8 U-P1-2: the guard set in _download_with_folder_sizes
+        is cleared here (finally) — the finish runs for both the
+        sync path and the worker path, so this is the one place that
+        can release it."""
+        try:
+            self._finish_download_enqueue_impl(
+                device, entries, download_dir, folder_sizes)
+        finally:
+            self._enqueue_busy = False
+
+    def _finish_download_enqueue_impl(self, device, entries, download_dir,
+                                      folder_sizes):
         """Enqueue after the folder sizes are known: disk-space check
         (v7 B-M10) first, then the real total in the toast (v7 B-M4)."""
         # Pass the entries as listed by the core: each carries
@@ -2880,11 +3391,16 @@ class MainWindow(QMainWindow):
         total_bytes = sum(e.size for e in entries if not e.is_dir)
         total_bytes += sum(size for size, _ in folder_sizes.values())
         truncated = any(t for _, t in folder_sizes.values())
-        ok, free, missing = self._local_disk_check(download_dir, total_bytes)
+        # v8 U-P1-1: the pre-check counts this batch PLUS the
+        # downloads already pending into the same directory — the
+        # same total the engine enforces (a single batch can fit
+        # while two stacked batches cannot).
+        check_bytes = total_bytes + self._pending_download_bytes(download_dir)
+        ok, free, missing = self._local_disk_check(download_dir, check_bytes)
         if not ok:
             QMessageBox.warning(
                 self, "磁盘空间不足",
-                f"下载需要约 {format_size(total_bytes)}，"
+                f"下载需要约 {format_size(check_bytes)}，"
                 f"“{download_dir}”剩余 {format_size(free)}，"
                 f"还缺 {format_size(missing)}。\n请清理磁盘或换一个下载目录。")
             return
@@ -3123,7 +3639,10 @@ class MainWindow(QMainWindow):
         failures with the async ones; ``async_failed`` counts only
         the callbacks that failed, so the success count is exact."""
         kind = batch["kind"]
-        verb = "重命名" if kind == "rename" else "移动"
+        # v8 B-M3: the empty-folder cleanup reuses this tracker with
+        # kind "delete" — same one-refresh + one-summary behaviour.
+        verb = {"rename": "重命名", "move": "移动",
+                "delete": "删除"}.get(kind, "处理")
         failed = batch.get("failed") or []
         succeeded = batch["total"] - batch.get("async_failed", 0)
         if batch.get("device_id") == self.active_device_id:
@@ -3462,6 +3981,21 @@ class MainWindow(QMainWindow):
             if gone:
                 note += f"，其中 {gone} 项本地文件已不存在，已标为待注意"
             self._notify(note, 6000)
+        # v8 C-S1: restored paused tasks were paused before this
+        # session — the queue file's mtime is the best-known (and
+        # conservative) pause time, so the expiry marker can still
+        # fire for a task that has been paused for days.
+        try:
+            qpath = self.data_dir / "queue.json"
+            qmtime = qpath.stat().st_mtime if qpath.exists() else time.time()
+        except Exception:
+            qmtime = time.time()
+        for item in self.local_files:
+            if item.status != "paused":
+                continue
+            for task in self._item_engine_tasks(item):
+                if task.paused:
+                    self._paused_since.setdefault(task.task_id, qmtime)
         self._update_summary()
         self._update_empty_states()
 
@@ -3664,6 +4198,10 @@ class MainWindow(QMainWindow):
                     reason = getattr(item, "skip_reason", "") or ""
                     if reason:
                         status_text += f"（{reason}）"
+                # v8 C-S1: a paused row whose server temp is about to
+                # expire says so in the status cell.
+                if item.status == "paused" and self._paused_temp_expiring(item):
+                    status_text += " · 断点将失效"
                 # v5 S1: a size-verified transfer shows "已校验".
                 if item.status == "done" and item.id in self._verified_items:
                     status_text += " · 已校验"
@@ -3808,6 +4346,15 @@ class MainWindow(QMainWindow):
         if not name_item:
             return
         item_id = name_item.data(Qt.UserRole)
+        menu = self._build_queue_context_menu(item_id)
+        if menu is not None:
+            menu.exec(self.queue_table.mapToGlobal(pos))
+
+    def _build_queue_context_menu(self, item_id: str) -> Optional[QMenu]:
+        """Build the queue row's context menu without showing it.
+        Split out of _queue_context_menu so tests can inspect and
+        trigger its actions (a modal QMenu.exec cannot be driven
+        offscreen — and its C++ loop cannot be mocked away)."""
         target = self._find_local(item_id)
         menu = QMenu(self)
         # v4 pause / resume: only the action that makes sense for
@@ -3818,6 +4365,26 @@ class MainWindow(QMainWindow):
                 menu.addAction("继续", lambda: self._resume_local_file(item_id))
             elif any(t.status in ("等待", "传输中", "重试中") for t in tasks):
                 menu.addAction("暂停", lambda: self._pause_local_file(item_id))
+            # v8 B-M1: retarget a failed/paused task to another
+            # checked device — a phone that died mid-queue no longer
+            # forces the user to delete and re-add the file.
+            failed_tasks = [t for t in tasks
+                            if t.status in ("失败", "已暂停")]
+            if failed_tasks:
+                submenu = menu.addMenu("换一台设备重试")
+                added = False
+                for task in failed_tasks:
+                    for dev in self.selected_devices():
+                        if dev.id == task.device_id:
+                            continue
+                        submenu.addAction(
+                            f"从 {task.device_name} 改投 {dev.display_name}",
+                            lambda t=task, d=dev:
+                                self._retarget_task(t, d))
+                        added = True
+                if not added:
+                    action = submenu.addAction("没有其他已勾选设备")
+                    action.setEnabled(False)
         # v7 B-M7: move the row in the queue (execution order =
         # queue order). Only when the core supports move_task, and
         # only the directions that make sense at this position.
@@ -3871,7 +4438,7 @@ class MainWindow(QMainWindow):
                     lambda _checked=False, v=value:
                         self._set_item_conflict_policy(item_id, v))
         menu.addAction("选择所有失败项", self.select_all_failed_local_files)
-        menu.exec(self.queue_table.mapToGlobal(pos))
+        return menu
 
     def _set_item_conflict_policy(self, item_id: str, policy: str):
         """v6 M7: apply a per-task conflict policy override."""
@@ -3956,6 +4523,167 @@ class MainWindow(QMainWindow):
         self._rebuild_queue_table()
         self._queue_changed()
 
+    def _retarget_task(self, task: TransferTask, new_device: Device) -> bool:
+        """v8 B-M1: move a failed/paused task to another device.
+        Uses the core's retarget_task() when it has landed; otherwise
+        a UI-side fallback (re-enqueue the same file on the new
+        device, mark the old task "已转移"). Either way the old task
+        never runs again and the new one restarts the transfer with
+        the row's conflict-policy override re-applied."""
+        retarget = getattr(self.engine, "retarget_task", None)
+        if callable(retarget):
+            before = set(self.engine.tasks)
+            try:
+                ok = bool(retarget(task.task_id, new_device.id))
+            except Exception as exc:
+                debug_log(f"换设备重试失败: {exc!r}")
+                self._notify(f"换设备重试失败：{compact_error(exc)}")
+                return False
+            if ok:
+                # The core moved the task, but the queue row still
+                # points at the retired task id — re-point it at the
+                # new task (found by diffing the task table) so the
+                # row keeps working (pause / remove / status).
+                item = self._find_local(task.local_file_id) \
+                    if task.local_file_id else None
+                if item is not None:
+                    new_ids = [tid for tid in self.engine.tasks
+                               if tid not in before]
+                    if new_ids:
+                        item.task_ids = [
+                            t if t != task.task_id else new_ids[0]
+                            for t in item.task_ids]
+                        item.device_results[task.device_id] = "已转移"
+                        item.device_results[new_device.id] = "上传中"
+                        item.status = "pending"
+                        self._refresh_queue_row(item)
+                        try:
+                            self.engine.save_queue_to_disk()
+                        except Exception as exc:
+                            debug_log(f"改投后队列落盘失败: {exc!r}")
+                self._notify(f"已改投 {new_device.display_name}，正在重试")
+                self._update_summary()
+            else:
+                self._notify("该任务现在不能换设备重试（可能已在传输中）")
+            return ok
+        # Fallback (core without retarget_task): rebuild the task on
+        # the new device. Queue rows are uploads only, so the
+        # direction is always "upload" here.
+        if task.status not in ("失败", "已暂停"):
+            self._notify("该任务现在不能换设备重试（可能已在传输中）")
+            return False
+        item = self._find_local(task.local_file_id) if task.local_file_id else None
+        new_task = TransferTask(
+            task_id=uuid.uuid4().hex, direction=task.direction,
+            device_id=new_device.id,
+            device_name=new_device.display_name,
+            local_path=task.local_path, remote_path=task.remote_path,
+            size=task.size, local_file_id=task.local_file_id,
+            is_dir=task.is_dir, local_mtime=task.local_mtime,
+            conflict_policy_override=getattr(
+                task, "conflict_policy_override", "") or "")
+        try:
+            if not self.engine.enqueue(new_task):
+                self._notify(f"{new_device.display_name} 上已有相同任务")
+                return False
+        except Exception as exc:
+            debug_log(f"换设备重试失败: {exc!r}")
+            self._notify(f"换设备重试失败：{compact_error(exc)}")
+            return False
+        task.status = "已转移"
+        task.paused = False
+        if item is not None:
+            item.task_ids = [t if t != task.task_id else new_task.task_id
+                             for t in item.task_ids]
+            item.device_results[task.device_id] = "已转移"
+            item.device_results[new_device.id] = "上传中"
+            item.status = "pending"
+            self._refresh_queue_row(item)
+        try:
+            self.engine.save_queue_to_disk()
+        except Exception as exc:
+            debug_log(f"改投后队列落盘失败: {exc!r}")
+        self._notify(f"已改投 {new_device.display_name}，正在重试")
+        self._update_summary()
+        return True
+
+    def _on_queue_rows_moved(self, parent, start, end, destination, row):
+        """v8 C-S4: a drag moved queue rows in the view — make the
+        model match (self.local_files order IS the execution order
+        at send time), then sync the engine's per-device queues to
+        the same order via move_task. Only the view order is trusted
+        here; the drag source/destination math is Qt's, not ours."""
+        new_order = []
+        for r in range(self.queue_table.rowCount()):
+            name_item = self.queue_table.item(r, 1)
+            if name_item is None:
+                continue
+            item = self._find_local(name_item.data(Qt.UserRole))
+            if item is not None:
+                new_order.append(item)
+        if len(new_order) != len(self.local_files):
+            # A row vanished mid-drag — rebuild the table from the
+            # model instead of trusting the view.
+            self._rebuild_queue_table()
+            return
+        self.local_files = new_order
+        self._sync_engine_order_from_view()
+        self._queue_changed()
+
+    def _sync_engine_order_from_view(self):
+        """Push the view order into the engine's per-device queues.
+        Only waiting tasks can move (same rule as the menu moves);
+        a task already running stays where it is. Bounded bubble
+        loop: each move_task call pulls one task one step toward its
+        place, so the loop always terminates."""
+        move_task = getattr(self.engine, "move_task", None)
+        if not callable(move_task):
+            return
+        try:
+            queues = getattr(self.engine, "device_queues", None) or {}
+        except Exception:
+            return
+        for device_id, queue in list(queues.items()):
+            try:
+                with queue.mutex:
+                    current = list(queue.queue)
+            except Exception:
+                continue
+            if len(current) < 2:
+                continue
+            # Desired order: tasks sorted by their row's position in
+            # the view; tasks whose row is gone keep their place.
+            pos = {}
+            for idx, item in enumerate(self.local_files):
+                for tid in item.task_ids:
+                    pos[tid] = idx
+            desired = sorted(current,
+                             key=lambda t: pos.get(t.task_id, 1 << 30))
+            for _ in range(len(current) * len(current) + 1):
+                if [t.task_id for t in current] == \
+                        [t.task_id for t in desired]:
+                    break
+                moved = False
+                for i, task in enumerate(current):
+                    if task.task_id != desired[i].task_id:
+                        try:
+                            if move_task(desired[i].task_id, "up"):
+                                moved = True
+                        except Exception as exc:
+                            debug_log(f"拖拽排序同步失败: {exc!r}")
+                        break
+                if not moved:
+                    break
+                try:
+                    with queue.mutex:
+                        current = list(queue.queue)
+                except Exception:
+                    break
+        try:
+            self.engine.save_queue_to_disk()
+        except Exception as exc:
+            debug_log(f"拖拽排序后队列落盘失败: {exc!r}")
+
     def _move_current_queue_row(self, direction: str):
         """v7 B-M7: Ctrl+↑/↓/Home on the queue table (see
         eventFilter)."""
@@ -4012,6 +4740,28 @@ class MainWindow(QMainWindow):
                 tasks.append(task)
         return tasks
 
+    def _paused_temp_expiring(self, item: LocalFileItem) -> bool:
+        """v8 C-S1: True when a paused item's server temp is within
+        one day of expiry (temp_max_age_days from config, default 7).
+        Pause time is tracked per session; restored tasks use the
+        queue file's mtime (see _restore_queue_from_disk). Unknown
+        pause times never warn — no false positives."""
+        tasks = [t for t in self._item_engine_tasks(item) if t.paused]
+        if not tasks:
+            return False
+        try:
+            max_age = max(1, int(self.config_manager.temp_max_age_days or 7))
+        except (TypeError, ValueError):
+            max_age = 7
+        now = time.time()
+        for task in tasks:
+            since = self._paused_since.get(task.task_id)
+            if since is None:
+                continue
+            if now - since > (max_age - 1) * 86400.0:
+                return True
+        return False
+
     def _pause_local_file(self, item_id: str):
         item = self._find_local(item_id)
         if not item:
@@ -4024,6 +4774,12 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 debug_log(f"暂停任务失败: {exc!r}")
         if paused:
+            # v8 C-S1: remember when each task paused, for the temp
+            # expiry marker.
+            now = time.time()
+            for task in self._item_engine_tasks(item):
+                if task.paused:
+                    self._paused_since.setdefault(task.task_id, now)
             # A queued task gets no engine callback (the worker just
             # skips it), so the row is flipped here; a running task
             # also reports back via _on_task_finished.
@@ -4045,6 +4801,15 @@ class MainWindow(QMainWindow):
         item = self._find_local(item_id)
         if not item:
             return
+        # v8 C-S1: a temp about to expire means the resume restarts
+        # from zero — say so before the user commits to it.
+        if self._paused_temp_expiring(item):
+            if QMessageBox.question(
+                    self, "断点将失效",
+                    "该任务的断点（服务器临时文件）即将过期，继续将从零开始重新传输。\n仍要继续吗？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No) != QMessageBox.Yes:
+                return
         resumed = 0
         for task in self._item_engine_tasks(item):
             if not task.paused:
@@ -4285,28 +5050,42 @@ class MainWindow(QMainWindow):
                     return
         if self._overall["active"] == 0:
             self._reset_overall()
-        # v7 A-11: free the connection from any in-flight thumbnail
-        # before the engine's first attempt (see the helper).
-        self._stop_thumbnails_before_transfer()
-        total = self.engine.enqueue_uploads(items, devices)
-        self._overall["task_count"] += total
-        # v6 M7: re-apply each row's remembered conflict override to
-        # the fresh tasks (enqueue_uploads builds new task objects).
-        for item in items:
-            override = getattr(item, "conflict_policy_override", "") or ""
-            if override:
-                for tid in item.task_ids:
-                    try:
-                        self.engine.set_task_conflict_policy(tid, override)
-                    except Exception as exc:
-                        debug_log(f"应用任务冲突策略失败: {exc!r}")
-            self._refresh_queue_row(item)
-        # v6 S7: pre-transfer estimate — how much is about to move.
-        total_bytes = sum(i.size for i in items) * len(devices)
-        self._notify(
-            f"已加入 {total} 个上传任务（每个任务仅提交一次），"
-            f"共 {format_size(total_bytes)}")
-        self._update_summary()
+        # v8 U-P1-2/U-P2-4: re-entrancy guard — the thumbnail-stop
+        # below pumps the event loop, so a second click lands INSIDE
+        # this call and would enqueue the same batch twice (the first
+        # call's tasks may already be "完成" by then, so the engine
+        # dedup no longer recognises them). While an enqueue is in
+        # flight, a second entry just returns.
+        if self._enqueue_busy:
+            return
+        self._enqueue_busy = True
+        self.send_btn.setEnabled(False)
+        try:
+            # v7 A-11: free the connection from any in-flight thumbnail
+            # before the engine's first attempt (see the helper).
+            self._stop_thumbnails_before_transfer()
+            total = self.engine.enqueue_uploads(items, devices)
+            self._overall["task_count"] += total
+            # v6 M7: re-apply each row's remembered conflict override to
+            # the fresh tasks (enqueue_uploads builds new task objects).
+            for item in items:
+                override = getattr(item, "conflict_policy_override", "") or ""
+                if override:
+                    for tid in item.task_ids:
+                        try:
+                            self.engine.set_task_conflict_policy(tid, override)
+                        except Exception as exc:
+                            debug_log(f"应用任务冲突策略失败: {exc!r}")
+                self._refresh_queue_row(item)
+            # v6 S7: pre-transfer estimate — how much is about to move.
+            total_bytes = sum(i.size for i in items) * len(devices)
+            self._notify(
+                f"已加入 {total} 个上传任务（每个任务仅提交一次），"
+                f"共 {format_size(total_bytes)}")
+            self._update_summary()
+        finally:
+            self._enqueue_busy = False
+            self.send_btn.setEnabled(True)
 
     def _stop_thumbnails_before_transfer(self):
         """v7 A-11 (UI half): stop the thumbnail worker BEFORE a
@@ -4406,6 +5185,9 @@ class MainWindow(QMainWindow):
             if task.task_id in self._running_task_ids:
                 self._running_task_ids.discard(task.task_id)
                 self._overall["active"] = max(0, self._overall["active"] - 1)
+            # v8 C-S1: a task that paused mid-transfer records its
+            # pause time for the temp expiry marker.
+            self._paused_since.setdefault(task.task_id, time.time())
             self._update_overall_status()
             if task.local_file_id:
                 item = self._find_local(task.local_file_id)
@@ -4509,6 +5291,12 @@ class MainWindow(QMainWindow):
         menu.addAction("管理 IP 前缀套餐", self.manage_prefix_presets)
         menu.addAction("导出设备…", self._export_devices)
         menu.addAction("导入设备…", self._import_devices)
+        menu.addSeparator()
+        # v8 B-M10: queue export/import — the pending list as a
+        # portable file (local path + target host + target dir +
+        # conflict policy, no passwords, no credentials of any kind).
+        menu.addAction("导出待传清单…", self._export_queue)
+        menu.addAction("导入待传清单…", self._import_queue)
         menu.addAction("传输历史记录", lambda: self.show_history(None))
         menu.addAction("回收站", self._open_trash_dialog)
         menu.addAction("运行性能设置", self.show_runtime_settings_dialog)
@@ -4626,6 +5414,214 @@ class MainWindow(QMainWindow):
                         f"请在设备编辑里补填：\n{names}")
         QMessageBox.information(self, "导入完成", summary)
 
+    # ------------------------------------------------------------------
+    # Queue export / import (v8 B-M10) — the pending list as a
+    # portable JSON file: local path + direction + target host/port +
+    # target dir + conflict policy. No passwords, no credentials of
+    # any kind. Import never crashes on a bad file: missing local
+    # files become "待注意" rows and an unmatched device makes the
+    # user pick one of the checked devices to take the task.
+    # ------------------------------------------------------------------
+    def _export_queue(self):
+        tasks = [t for t in self.engine.tasks.values()
+                 if t.status in ("等待", "传输中", "重试中", "已暂停")]
+        if not tasks:
+            QMessageBox.information(self, "没有待传任务",
+                                    "当前没有等待、传输中、重试中或已暂停的任务。")
+            return
+        records = []
+        for task in tasks:
+            # Canonical v8 M10 format, shared with Tk (see
+            # impl-v8-integration.md): local_path + direction +
+            # device_host/device_port + remote_rel_path/remote_dir +
+            # conflict_policy. The target_* keys are kept as aliases
+            # for older readers. No passwords, ever.
+            rel = task.remote_path
+            if rel.startswith(REMOTE_ROOT):
+                rel = rel[len(REMOTE_ROOT):]
+            records.append({
+                "local_path": task.local_path,
+                "direction": task.direction,
+                "target_host": task.device_name,
+                "target_port": None,
+                "target_dir": task.remote_path,
+                "device_host": task.device_name,
+                "device_port": None,
+                "remote_rel_path": rel,
+                "remote_dir": "/".join(rel.split("/")[:-1]),
+                "conflict_policy": getattr(
+                    task, "conflict_policy_override", "") or "",
+                "is_dir": bool(task.is_dir),
+                "size": task.size,
+            })
+        # target_host is the device NAME at export time; the host/port
+        # pair is resolved from the live device list by display name
+        # and stored back into the record before writing.
+        for record, task in zip(records, tasks):
+            device = next((d for d in self.devices
+                           if d.id == task.device_id), None)
+            if device is not None:
+                record["target_host"] = device.host
+                record["target_port"] = device.port
+                record["device_host"] = device.host
+                record["device_port"] = device.port
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出待传清单", "winftpx-queue.json", "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(
+                json.dumps({"version": 1, "kind": "winftpx-queue",
+                            "exported_at": datetime.datetime.now().strftime(
+                                "%Y-%m-%d %H:%M:%S"),
+                            "tasks": records},
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+            return
+        QMessageBox.information(
+            self, "导出完成", f"已导出 {len(records)} 个待传任务到：{path}")
+
+    def _import_queue(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入待传清单", self._last_dir, "JSON 文件 (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "导入失败", f"文件不是有效的 JSON：{exc}")
+            return
+        if not isinstance(data, dict) or not isinstance(
+                data.get("tasks"), list):
+            QMessageBox.critical(
+                self, "导入失败",
+                "文件格式不对：需要 {\"tasks\": [...]}。")
+            return
+        checked = self.selected_devices()
+        if not checked:
+            QMessageBox.warning(self, "没有勾选设备",
+                                "请先勾选至少一台设备来承接导入的任务。")
+            return
+        imported = 0
+        attention = []
+        picked = {}
+        for record in data["tasks"]:
+            if not isinstance(record, dict):
+                continue
+            local_path = str(record.get("local_path") or "")
+            direction = str(record.get("direction") or "upload")
+            policy = str(record.get("conflict_policy") or "")
+            # Canonical v8 M10 keys first, target_* aliases second
+            # (Tk writes device_host/remote_rel_path; older Qt files
+            # only have target_host/target_dir).
+            host = str(record.get("device_host")
+                       or record.get("target_host") or "")
+            port = record.get("device_port")
+            if port is None:
+                port = record.get("target_port")
+            rel = str(record.get("remote_rel_path")
+                      or record.get("target_dir") or "")
+            if rel.startswith(REMOTE_ROOT):
+                rel = rel[len(REMOTE_ROOT):]
+            if not local_path:
+                continue
+            if direction != "download" and not Path(local_path).exists():
+                attention.append(local_path)
+                continue
+            device = next(
+                (d for d in self.devices
+                 if d.host == host
+                 and (port is None or d.port == port)), None)
+            if device is None:
+                key = (host, port)
+                if key not in picked:
+                    names = [d.display_name for d in checked]
+                    chosen, ok = QInputDialog.getItem(
+                        self, "选择承接设备",
+                        f"清单里的设备 {host}:{port or ''} 不在本机列表中，\n"
+                        "请选一台已勾选设备承接该任务：",
+                        names, 0, False)
+                    if not ok:
+                        attention.append(local_path)
+                        continue
+                    picked[key] = next(
+                        d for d in checked if d.display_name == chosen)
+                device = picked[key]
+            if direction == "download":
+                # A pending download's destination usually does not
+                # exist yet — that is the point of importing it, not
+                # a reason to flag it. Rebuild the download dir from
+                # the recorded destination so the file lands where the
+                # export said, not in today's global download dir.
+                if rel and local_path.endswith(rel):
+                    base = local_path[:len(local_path) - len(rel)]
+                    base = base.rstrip("/\\") or "/"
+                else:
+                    base = str(Path(local_path).parent)
+                try:
+                    Path(base).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    base = self._download_dir_for(device)
+                name = (rel.rsplit("/", 1)[-1]
+                        or Path(local_path).name)
+                self._enqueue_downloads(
+                    device,
+                    [RemoteFile(name=name, rel_path=rel,
+                                is_dir=bool(record.get("is_dir")))],
+                    base)
+            else:
+                before = {normalise_path_key(x.path)
+                          for x in self.local_files}
+                self.add_file_entries(
+                    [(Path(local_path), Path(local_path).name)])
+                item = next(
+                    (x for x in self.local_files
+                     if normalise_path_key(x.path)
+                     == normalise_path_key(local_path)), None)
+                if item is None:
+                    attention.append(local_path)
+                    continue
+                # v8 M10 (integration): the recorded remote subfolder
+                # must survive the import — without this every imported
+                # upload lands in the phone root with its basename.
+                if rel:
+                    item.remote_rel_path = rel
+                item.conflict_policy_override = policy
+                self._refresh_queue_row(item)
+                total = self.engine.enqueue_uploads([item], [device])
+                if policy:
+                    for tid in item.task_ids:
+                        try:
+                            self.engine.set_task_conflict_policy(tid, policy)
+                        except Exception as exc:
+                            debug_log(f"应用导入任务冲突策略失败: {exc!r}")
+                if total == 0 and \
+                        normalise_path_key(local_path) in before:
+                    # Already in the queue with a live task — the
+                    # engine deduped it; still counts as imported.
+                    pass
+            imported += 1
+        summary = f"已导入 {imported} 个任务"
+        if attention:
+            summary += (f"，{len(attention)} 项本地文件不存在或未承接，"
+                        "已标为待注意：\n" +
+                        "\n".join(f"· {p}" for p in attention[:10]))
+            if len(attention) > 10:
+                summary += f"\n……等共 {len(attention)} 项"
+        for missing in attention:
+            if Path(missing).exists():
+                continue
+            item = LocalFileItem(id=uuid.uuid4().hex, path=missing, size=0)
+            item.status = "attention"
+            item.error = "本地文件已不存在（导入清单）"
+            self.local_files.append(item)
+            self._insert_queue_row(item)
+        self._update_summary()
+        QMessageBox.information(self, "导入完成", summary)
+
     def _show_log_viewer(self):
         """v7 C-S4: in-app log viewer (logs/winftpx.log tail)."""
         dlg = LogViewerDialog(self, self.data_dir / "logs" / "winftpx.log")
@@ -4647,7 +5643,7 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             total = TRASH_DEFAULT_MAX_TOTAL_BYTES
         try:
-            stall = max(5, min(300, int(settings.get(
+            stall = max(1, min(600, int(settings.get(
                 "stall_timeout_seconds", STALL_TIMEOUT_DEFAULT_SECONDS) or 0)))
         except (TypeError, ValueError):
             stall = STALL_TIMEOUT_DEFAULT_SECONDS
@@ -4670,7 +5666,9 @@ class MainWindow(QMainWindow):
                 1, min(365, int(self.config_manager.temp_max_age_days or 7))),
             trash_max_age_days=trash_age,
             trash_max_total_mb=trash_total // (1024 * 1024),
-            stall_timeout_seconds=stall_timeout)
+            stall_timeout_seconds=stall_timeout,
+            # v8 C-S5: completion sound toggle, default off.
+            completion_sound=self._completion_sound_enabled())
         if dlg.exec() != QDialog.Accepted:
             return
         validated = self.config_manager._validated_runtime_settings(dlg.values())
@@ -4716,7 +5714,22 @@ class MainWindow(QMainWindow):
         self.config_manager.settings["follow_system_theme"] = \
             self._follow_system_theme
         self._apply_follow_system_theme()
-        self._save_config_now()
+        # v8 C-S5: the sound toggle is an unknown settings key —
+        # ConfigManager.save() deep-copies unknown keys, so writing
+        # it into settings[...] survives the save. getattr, not a
+        # direct call, so older test doubles of the dialog (v7
+        # D-P2-7's StubSettings) keep working — the real dialog
+        # always has completion_sound().
+        self.config_manager.settings["completion_sound"] = \
+            getattr(dlg, "completion_sound", lambda: False)()
+        # v8 A-U4: a refused config save must not be reported as
+        # "已保存" — say so instead, and stop there.
+        if not self._save_config_now():
+            QMessageBox.warning(
+                self, "配置保存失败",
+                "配置文件曾因损坏加载默认值，已拒绝覆盖以保护原有设备列表。\n"
+                "请先检查隔离的 devices.corrupt.*.json 文件。")
+            return
         limit = self._speed_limit_kbps()
         limit_text = f"；限速：{limit} KB/s" if limit else "；限速：不限"
         self.statusBar().showMessage(

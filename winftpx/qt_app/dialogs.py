@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem,
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
-    QTableWidget, QTableWidgetItem, QVBoxLayout, QLineEdit, QMessageBox,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMessageBox,
 )
 
 from ..config import DEFAULT_PORT
@@ -44,6 +45,50 @@ def is_valid_ip_prefix(prefix: str) -> bool:
     if not 1 <= len(parts) <= 3:
         return False
     return all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+
+def probe_ftp_ports(host: str, ports=(2121, 21), timeout: float = 2.0):
+    """v8 B-M7: try each port in order; return (port, details) where
+    port is the first that answers with a 220 greeting, or None when
+    none does. Prefers the core's lan_scan.probe_ftp_port when it
+    has landed; otherwise a plain socket connect + greeting read.
+    details lists every port tried and what it said, for the dialog.
+    """
+    import socket as _socket
+    details = []
+    probe_fn = None
+    try:
+        from ..lan_scan import probe_ftp_port as _core_probe
+        probe_fn = _core_probe
+    except Exception:
+        probe_fn = None
+    for port in ports:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            continue
+        if probe_fn is not None:
+            try:
+                ok, msg = probe_fn(host, port, timeout=timeout)
+            except TypeError:
+                ok, msg = probe_fn(host, port)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            details.append(f"{port}：{msg or ('220' if ok else '无响应')}")
+            if ok:
+                return port, details
+            continue
+        try:
+            with _socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                greeting = sock.recv(256).decode("utf-8", "replace").strip()
+            if greeting.startswith("220"):
+                details.append(f"{port}：{greeting}")
+                return port, details
+            details.append(f"{port}：{greeting or '无 220 问候'}")
+        except Exception as exc:
+            details.append(f"{port}：{exc}")
+    return None, details
 
 
 def show_error_details(parent, title: str, short: str, full: str) -> None:
@@ -86,11 +131,16 @@ class ClickableLabel(QLabel):
 
 
 class DeviceDialog(QDialog):
+    # v8 B-M7: the port probe runs in a worker thread and reports
+    # back here (port, or -1 when nothing answered).
+    probe_finished = Signal(int, str)
+
     def __init__(self, parent, device: Optional[Device], presets: List[str]):
         super().__init__(parent)
         self.setWindowTitle("编辑设备" if device else "添加设备")
         self.device = device
         self.presets = list(presets)
+        self.probe_finished.connect(self._on_probe_finished)
         # Default so build_device() never misses result_prefix, even if
         # _on_save is bypassed (v2 only set it inside _on_save).
         self.result_prefix = device.prefix if device else (
@@ -111,6 +161,17 @@ class DeviceDialog(QDialog):
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(device.port if device else DEFAULT_PORT)
         layout.addRow("端口：", self.port_spin)
+        # v8 B-M7: probe which port answers (2121, then 21) so the
+        # user does not have to guess. Runs in a worker thread —
+        # the dialog never blocks on a dead host.
+        probe_row = QHBoxLayout()
+        self.probe_btn = QPushButton("探测端口")
+        self.probe_btn.clicked.connect(self._on_probe_ports)
+        probe_row.addWidget(self.probe_btn)
+        self.probe_label = QLabel("")
+        self.probe_label.setWordWrap(True)
+        probe_row.addWidget(self.probe_label, 1)
+        layout.addRow(probe_row)
         # v7 integration (S2, Qt side; Tk already had it): per-device
         # speed limit, 0 = follow the global limit. Read with
         # getattr like the other v6/v7 fields so the dialog also
@@ -157,6 +218,39 @@ class DeviceDialog(QDialog):
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         layout.addRow(buttons)
+
+    def _on_probe_ports(self):
+        """v8 B-M7: try 2121 then 21 on the entered IP, in a worker
+        thread; the first port that answers with 220 wins."""
+        prefix = self.prefix_combo.currentText().strip()
+        suffix = self.suffix_edit.text().strip()
+        if not prefix or not suffix.isdigit():
+            self.probe_label.setText("请先填好 IP 前缀和最后一段。")
+            return
+        host = prefix + suffix
+        self.probe_btn.setEnabled(False)
+        self.probe_label.setText("正在探测 2121、21……")
+
+        def _run():
+            try:
+                port, details = probe_ftp_ports(host, ports=(2121, 21))
+            except Exception as exc:
+                port, details = None, [str(exc)]
+            try:
+                self.probe_finished.emit(
+                    int(port) if port else -1, "；".join(details))
+            except RuntimeError:
+                pass  # dialog already gone
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_probe_finished(self, port: int, details: str):
+        self.probe_btn.setEnabled(True)
+        if port and port > 0:
+            self.port_spin.setValue(port)
+            self.probe_label.setText(f"端口 {port} 可用，已填入。")
+        else:
+            self.probe_label.setText(f"两个端口都不通：{details}")
 
     def _validate_values(self) -> Optional[str]:
         """Validate the entered values by trial-constructing a Device
@@ -262,7 +356,7 @@ class LanScanDialog(QDialog):
 
     def __init__(self, parent, default_prefix: str, scan_fn,
                  on_found, on_finished, recent_prefixes=None,
-                 default_ports=None):
+                 default_ports=None, known_keys=None):
         super().__init__(parent)
         self.setWindowTitle("扫描局域网 FTP")
         self.resize(440, 460)
@@ -270,6 +364,10 @@ class LanScanDialog(QDialog):
         self._on_found = on_found
         self._on_finished = on_finished
         self._prefix = default_prefix
+        # v8 B-M5/S7: (host, port) pairs already in the device list
+        # before this scan — found servers NOT in the set are marked
+        # "新发现", known ones "已在列表中".
+        self._known_keys = {(str(h), int(p)) for h, p in (known_keys or [])}
         self._stop = threading.Event()
         self._found_count = 0
         self._scanned = 0
@@ -468,6 +566,14 @@ class LanScanDialog(QDialog):
         port = getattr(server, "port", "")
         banner = getattr(server, "banner", "") or ""
         label = f"{host}:{port}" + (f" — {banner}" if banner else "")
+        # v8 B-M5/S7: new faces stand out in the scan results.
+        try:
+            key = (str(host), int(port))
+        except (TypeError, ValueError):
+            key = None
+        if key is not None:
+            label += ("（已在列表中）" if key in self._known_keys
+                      else "（新发现）")
         self.found_list.addItem(label)
         self._update_status()
         self._on_found(server, prefix)
@@ -609,35 +715,52 @@ class RuntimeSettingsDialog(QDialog):
                  temp_max_age_days: int = 7,
                  trash_max_age_days: int = 30,
                  trash_max_total_mb: int = 2048,
-                 stall_timeout_seconds: int = 30):
+                 stall_timeout_seconds: int = 30,
+                 completion_sound: bool = False):
         super().__init__(parent)
         self.setWindowTitle("运行性能设置")
-        layout = QFormLayout(self)
-        layout.addRow(QLabel("高级参数适用于稳定的局域网环境；建议先保留默认值。"))
+        # v8 C-S6: three tabs — 传输 / 回收站 / 界面 — instead of one
+        # long scrolling form. Every field from before is still here
+        # (same widgets, same accessors); only the layout changed.
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("高级参数适用于稳定的局域网环境；建议先保留默认值。"))
+        tabs = QTabWidget(self)
+        transfer_tab = QWidget()
+        transfer_form = QFormLayout(transfer_tab)
+        trash_tab = QWidget()
+        trash_form = QFormLayout(trash_tab)
+        ui_tab = QWidget()
+        ui_form = QFormLayout(ui_tab)
+        tabs.addTab(transfer_tab, "传输")
+        tabs.addTab(trash_tab, "回收站")
+        tabs.addTab(ui_tab, "界面")
+        layout.addWidget(tabs, 1)
+        # Local alias so the row-building code below reads unchanged.
+        layout_add = transfer_form.addRow
         self.parallel_spin = QSpinBox(); self.parallel_spin.setRange(1, 8)
         self.parallel_spin.setValue(runtime["max_parallel_transfers"])
-        layout.addRow("最大并行传输 (1–8)：", self.parallel_spin)
+        layout_add("最大并行传输 (1–8)：", self.parallel_spin)
         self.interval_spin = QSpinBox(); self.interval_spin.setRange(60, 1000)
         self.interval_spin.setValue(runtime["progress_ui_interval_ms"])
-        layout.addRow("界面刷新间隔毫秒 (60–1000)：", self.interval_spin)
+        layout_add("界面刷新间隔毫秒 (60–1000)：", self.interval_spin)
         self.flush_spin = QSpinBox(); self.flush_spin.setRange(100, 5000)
         self.flush_spin.setValue(runtime["history_flush_delay_ms"])
-        layout.addRow("历史批量保存毫秒 (100–5000)：", self.flush_spin)
+        layout_add("历史批量保存毫秒 (100–5000)：", self.flush_spin)
         self.ttl_spin = QSpinBox(); self.ttl_spin.setRange(1, 120)
         self.ttl_spin.setValue(int(runtime["connection_health_ttl_seconds"]))
-        layout.addRow("连接健康 TTL 秒 (1–120)：", self.ttl_spin)
+        layout_add("连接健康 TTL 秒 (1–120)：", self.ttl_spin)
         self.conflict_combo = QComboBox()
         for value, label in CONFLICT_CHOICES:
             self.conflict_combo.addItem(label, value)
         index = self.conflict_combo.findData(conflict_policy)
         self.conflict_combo.setCurrentIndex(index if index >= 0 else 0)
-        layout.addRow("同名文件冲突：", self.conflict_combo)
+        layout_add("同名文件冲突：", self.conflict_combo)
         # v5 M10: global speed limit, 0 = unlimited.
         self.speed_spin = QSpinBox()
         self.speed_spin.setRange(0, 102400)
         self.speed_spin.setValue(max(0, int(speed_limit_kbps or 0)))
         self.speed_spin.setSuffix(" KB/s")
-        layout.addRow("限速 (0 = 不限)：", self.speed_spin)
+        layout_add("限速 (0 = 不限)：", self.speed_spin)
         # v5 S7: retry policy, aligned with the core config model —
         # TOTAL attempts (1 = no retry), split by direction, plus the
         # base backoff. Values are persisted in settings and pushed
@@ -645,11 +768,11 @@ class RuntimeSettingsDialog(QDialog):
         self.retry_dl_spin = QSpinBox(); self.retry_dl_spin.setRange(1, 5)
         self.retry_dl_spin.setValue(
             max(1, min(5, int(retry_download_attempts or 3))))
-        layout.addRow("下载总尝试次数 (1 = 不重试)：", self.retry_dl_spin)
+        layout_add("下载总尝试次数 (1 = 不重试)：", self.retry_dl_spin)
         self.retry_ul_spin = QSpinBox(); self.retry_ul_spin.setRange(1, 5)
         self.retry_ul_spin.setValue(
             max(1, min(5, int(retry_upload_attempts or 2))))
-        layout.addRow("上传总尝试次数 (1 = 不重试)：", self.retry_ul_spin)
+        layout_add("上传总尝试次数 (1 = 不重试)：", self.retry_ul_spin)
         self.backoff_spin = QDoubleSpinBox()
         # v6: the core clamps the backoff to >= 0.1 s, so 0.0 was a
         # lie in the UI — the floor is 0.1 here too.
@@ -657,44 +780,51 @@ class RuntimeSettingsDialog(QDialog):
         self.backoff_spin.setSingleStep(0.5)
         self.backoff_spin.setValue(max(0.1, float(retry_backoff_seconds or 0.5)))
         self.backoff_spin.setSuffix(" 秒")
-        layout.addRow("重试退避间隔 (0.1–10 秒)：", self.backoff_spin)
-        self.reduce_check = QCheckBox("减少动态效果")
-        self.reduce_check.setChecked(bool(reduce_motion))
-        layout.addRow(self.reduce_check)
-        # v5 S10: follow the OS light/dark setting when available.
-        self.follow_theme_check = QCheckBox("跟随系统主题")
-        self.follow_theme_check.setChecked(bool(follow_system_theme))
-        layout.addRow(self.follow_theme_check)
-        # v7 D-P2-7: temp expiry (core v6 M1, 1–365) plus the trash
-        # caps and the stall watchdog timeout (core v7 M1/M5).
-        # The ranges match the core's own clamps.
+        layout_add("重试退避间隔 (0.1–10 秒)：", self.backoff_spin)
+        # v7 D-P2-7: temp expiry (core v6 M1, 1–365) plus the stall
+        # watchdog timeout (core v7 M1). Ranges match the core's own
+        # clamps: temp 1–365, stall 1–600 (v8 U-P2-1 — the old 5–300
+        # silently rewrote a hand-set 600 or 1–4 on save).
         self.temp_spin = QSpinBox()
         self.temp_spin.setRange(1, 365)
         self.temp_spin.setValue(max(1, min(365, int(temp_max_age_days or 7))))
         self.temp_spin.setSuffix(" 天")
-        layout.addRow("临时文件保留天数 (1–365)：", self.temp_spin)
+        layout_add("临时文件保留天数 (1–365)：", self.temp_spin)
+        self.stall_spin = QSpinBox()
+        self.stall_spin.setRange(1, 600)
+        self.stall_spin.setValue(
+            max(1, min(600, int(stall_timeout_seconds or 30))))
+        self.stall_spin.setSuffix(" 秒")
+        layout_add("传输停滞超时 (1–600 秒)：", self.stall_spin)
+        # v7 D-P2-7: trash caps (core v7 M5). 0 = no expiry / no cap.
         self.trash_age_spin = QSpinBox()
         self.trash_age_spin.setRange(0, 365)
         self.trash_age_spin.setValue(max(0, min(365, int(trash_max_age_days or 0))))
         self.trash_age_spin.setSuffix(" 天")
-        layout.addRow("回收站备份保留天数 (0 = 不过期)：", self.trash_age_spin)
+        trash_form.addRow("回收站备份保留天数 (0 = 不过期)：", self.trash_age_spin)
         self.trash_total_spin = QSpinBox()
         self.trash_total_spin.setRange(0, 102400)
         self.trash_total_spin.setValue(
             max(0, min(102400, int(trash_max_total_mb or 0))))
         self.trash_total_spin.setSuffix(" MB")
-        layout.addRow("回收站总容量上限 (0 = 不限)：", self.trash_total_spin)
-        self.stall_spin = QSpinBox()
-        self.stall_spin.setRange(5, 300)
-        self.stall_spin.setValue(
-            max(5, min(300, int(stall_timeout_seconds or 30))))
-        self.stall_spin.setSuffix(" 秒")
-        layout.addRow("传输停滞超时 (5–300 秒)：", self.stall_spin)
+        trash_form.addRow("回收站总容量上限 (0 = 不限)：", self.trash_total_spin)
+        self.reduce_check = QCheckBox("减少动态效果")
+        self.reduce_check.setChecked(bool(reduce_motion))
+        ui_form.addRow(self.reduce_check)
+        # v5 S10: follow the OS light/dark setting when available.
+        self.follow_theme_check = QCheckBox("跟随系统主题")
+        self.follow_theme_check.setChecked(bool(follow_system_theme))
+        ui_form.addRow(self.follow_theme_check)
+        # v8 C-S5: a short beep when a batch finishes (off by
+        # default; the VM can only verify the trigger, not the sound).
+        self.sound_check = QCheckBox("传输完成时提示音")
+        self.sound_check.setChecked(bool(completion_sound))
+        ui_form.addRow(self.sound_check)
         buttons = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel, self)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
+        layout.addWidget(buttons)
 
     def values(self) -> dict:
         return {
@@ -738,6 +868,10 @@ class RuntimeSettingsDialog(QDialog):
 
     def follow_system_theme(self) -> bool:
         return bool(self.follow_theme_check.isChecked())
+
+    def completion_sound(self) -> bool:
+        """v8 C-S5: beep when a batch finishes (default off)."""
+        return bool(self.sound_check.isChecked())
 
 
 class HistoryDialog(QDialog):

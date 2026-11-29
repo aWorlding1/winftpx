@@ -63,8 +63,9 @@ from .models import (
     TransferOutcomeUncertain, TransferSkipped,
 )
 from .utils import (
-    TEMP_SUFFIX, is_transient_transfer_error, normalise_remote_rel_path,
-    parse_remote_time, parse_remote_time_candidates, unique_local_path,
+    TEMP_SUFFIX, compare_mtime, is_transient_transfer_error,
+    normalise_remote_rel_path, parse_remote_time,
+    parse_remote_time_candidates, unique_local_path,
 )
 
 # Serialises the check-then-rename of a download's final local name
@@ -609,7 +610,15 @@ class FTPConnection:
         e.g. "照片/2026" or "新建文件夹". Returns the absolute remote
         directory with a trailing '/'. Used by folder uploads and by
         the engine's create_remote_folder().
+
+        v8 P3-3: same busy entry check as the other control methods —
+        without it an MKD could interleave with another thread's data
+        transfer on this connection (ftplib would read the wrong
+        reply). upload()'s prepare phase calls this as the transfer
+        owner, so it passes the check.
         """
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输，无法创建远程目录")
         rel = normalise_remote_rel_path(remote_dir, REMOTE_ROOT)
         if not rel:
             self.ensure_remote_root()
@@ -723,6 +732,60 @@ class FTPConnection:
         target = REMOTE_ROOT + (folder_rel + "/" if folder_rel else "")
         files = self.list_recursive(target)
         return sum(f.size for f in files), self.list_truncated
+
+    def find_empty_folders(self, rel: str = "") -> List[str]:
+        """v8 M3: empty folders under ``rel`` ("" = the remote root),
+        as '/'-separated paths relative to REMOTE_ROOT.
+
+        "Empty" means the folder holds no files anywhere in its
+        subtree — a folder that contains only empty folders DOES
+        count ("只含空目录的才算"). The result is ordered deepest
+        first, so the UI can delete in list order in one pass (RMD
+        fails on a non-empty directory, so a parent is only deleted
+        after its empty children are gone) and then re-scan if it
+        wants to confirm. The queried folder itself is never
+        reported. A truncated walk sets ``self.list_truncated`` and
+        the result stays sound: folders whose subtree was not fully
+        explored are never reported empty. Raises when the listing
+        itself fails.
+        """
+        root_rel = normalise_remote_rel_path(rel, REMOTE_ROOT)
+        self.list_truncated = False
+        all_dirs: set = set()
+        file_ancestors: set = set()
+        unexplored: set = set()
+        file_count = 0
+        stack = [root_rel]
+        seen = set()
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current.count("/") >= _MAX_RECURSIVE_DEPTH:
+                self.list_truncated = True
+                unexplored.add(current)
+                continue
+            entries = self.list_files(
+                REMOTE_ROOT + (current + "/" if current else ""))
+            for entry in entries:
+                if entry.is_dir:
+                    all_dirs.add(entry.rel_path)
+                    stack.append(entry.rel_path)
+                else:
+                    file_count += 1
+                    parts = entry.rel_path.split("/")[:-1]
+                    for i in range(1, len(parts) + 1):
+                        file_ancestors.add("/".join(parts[:i]))
+            if file_count >= _MAX_RECURSIVE_FILES:
+                self.list_truncated = True
+                unexplored.update(stack)
+                break
+        empty = [d for d in all_dirs
+                 if d not in file_ancestors
+                 and not any(d == u or u.startswith(d + "/")
+                             for u in unexplored)]
+        return sorted(empty, key=lambda d: (-d.count("/"), d.lower()))
 
     def free_space(self) -> Optional[int]:
         """v6 S1: phone free space in bytes, or None when unknown.
@@ -1095,6 +1158,18 @@ class FTPConnection:
             return None
         return self._remote_mtime(REMOTE_ROOT + rel)
 
+    def remote_mtime_candidates(self, name: str) -> List[float]:
+        """v8 A3: public wrapper for _remote_mtime_candidates — all
+        plausible readings of a remote file's MDTM timestamp (UTC and
+        local; [] when MDTM is unavailable). The engine's download
+        "newer" gate uses this (fresh on every attempt) instead of
+        the single UTC reading remote_mtime() returns. Same absolute
+        -path rule as remote_mtime (v7 R3)."""
+        rel = normalise_remote_rel_path(name, REMOTE_ROOT)
+        if not rel:
+            return []
+        return self._remote_mtime_candidates(REMOTE_ROOT + rel)
+
     def _compare_remote(self, filename: str, local_size: int,
                         local_mtime: float,
                         target_dir: str = REMOTE_ROOT) -> str:
@@ -1269,17 +1344,24 @@ class FTPConnection:
     def _delete_temp_if_safe(self, temp_name: str, expected_size: int,
                              remote_dir: str = REMOTE_ROOT) -> None:
         """Delete a temp file that is known to be unusable (cancelled /
-        failed transfer). v5 audit §2.11: when SIZE is unsupported
-        (temp_size is None) the old code never deleted anything, so
-        every failed upload left a temp on the phone. All callers only
-        invoke this for temps that must not be kept, so delete it
-        even when its size cannot be read.
+        failed transfer).
+
+        v8 P3-2: when SIZE is unsupported (temp_size is None) the temp
+        is KEPT — its size cannot be read, so "unusable" cannot be
+        proven, and deleting it destroys the evidence for a
+        "待确认" outcome (the user can neither tell whether the bytes
+        landed nor resume from the complete temp). The v5 rationale
+        ("delete even when unreadable") only ever served this one
+        caller — the upload error path before TransferOutcomeUncertain
+        — and it is wrong there: a complete temp must survive for
+        inspection/resume, exactly as it does on the SIZE-supported
+        path (temp_size == size protects it).
         """
         try:
             assert self.ftp is not None
             self.ftp.cwd(remote_dir)
             temp_size = self._remote_size(temp_name)
-            if temp_size is None or temp_size != expected_size:
+            if temp_size is not None and temp_size != expected_size:
                 self.ftp.delete(temp_name)
                 debug_log(f"已清理临时文件: {temp_name}")
         except Exception as cleanup_exc:
@@ -1414,15 +1496,19 @@ class FTPConnection:
                         debug_log(f"跳过策略：远程文件内容已变，改按重命名上传: {rel}")
                         policy = "rename"
                 if policy == "newer":
-                    # v7 M6: only upload when the local file is newer
-                    # than the remote one; otherwise skip as "已是最新".
-                    # A missing remote file uploads normally (in
-                    # place); an unreadable timestamp degrades to
-                    # "rename" and records the hint instead of
-                    # guessing. Comparison: "identical" by either
-                    # clock reading (v6 P2-1) skips; otherwise the
-                    # local file must beat the first (UTC, RFC 3659)
-                    # reading by more than 2 s to count as newer.
+                    # v8 A3: the verdict comes from utils.compare_mtime
+                    # (shared with the download gate in transfer.py):
+                    # only when EVERY candidate reading agrees is the
+                    # verdict decisive. "same" / "remote_newer" ->
+                    # skip as "已是最新"; "local_newer" -> overwrite
+                    # in place; "ambiguous" (the readings straddle
+                    # local — a 1 h difference is undecidable when the
+                    # server's clock convention is unknown) -> degrade
+                    # to "rename" and keep both copies instead of
+                    # guessing. The v7 rule (local must beat
+                    # candidates[0], the UTC reading) overwrote a
+                    # newer remote file in negative timezones and
+                    # wrongly skipped in positive ones.
                     try:
                         local_mtime_live = local_path.stat().st_mtime
                     except OSError:
@@ -1441,28 +1527,30 @@ class FTPConnection:
                                 "newer→rename（远端时间不可读）")
                             debug_log(f"newer 策略：远端时间不可读，改按重命名上传: {rel}")
                             policy = "rename"
-                    elif local_mtime_live and any(
-                            abs(c - local_mtime_live)
-                            <= _MTIME_TOLERANCE_PRECISE_SECONDS
-                            for c in candidates):
-                        raise TransferSkipped(
-                            f"远端文件已是最新，已跳过：{rel}",
-                            final_name=rel, unchanged=True,
-                            skip_reason="已是最新")
-                    elif (local_mtime_live
-                            and local_mtime_live > candidates[0]
-                            + _MTIME_TOLERANCE_PRECISE_SECONDS):
-                        policy = "overwrite"  # local is newer: update in place
-                    elif local_mtime_live:
-                        raise TransferSkipped(
-                            f"远端文件已是最新，已跳过：{rel}",
-                            final_name=rel, unchanged=True,
-                            skip_reason="已是最新")
-                    else:
+                    elif not local_mtime_live:
                         self.last_policy_degraded = (
                             "newer→rename（本地时间不可读）")
                         debug_log(f"newer 策略：本地时间不可读，改按重命名上传: {rel}")
                         policy = "rename"
+                    else:
+                        verdict = compare_mtime(
+                            local_mtime_live, candidates,
+                            _MTIME_TOLERANCE_PRECISE_SECONDS)
+                        if verdict in ("same", "remote_newer"):
+                            raise TransferSkipped(
+                                f"远端文件已是最新，已跳过：{rel}",
+                                final_name=rel, unchanged=True,
+                                skip_reason="已是最新")
+                        if verdict == "local_newer":
+                            policy = "overwrite"  # local is newer: update in place
+                        else:  # "ambiguous"
+                            self.last_policy_degraded = (
+                                "newer→rename（远端时间不确定）")
+                            debug_log(f"newer 策略：远端时间不确定（候选 "
+                                      f"{candidates} 与本地 "
+                                      f"{local_mtime_live} 交错），"
+                                      f"改按重命名上传: {rel}")
+                            policy = "rename"
                 if policy == "overwrite":
                     final_name = filename
                 else:
@@ -1752,6 +1840,17 @@ class FTPConnection:
                             except Exception:
                                 pass
                             backup_name = None
+                        else:
+                            # v8 P3-5: rename policy — there is no
+                            # backup to restore, so delete the
+                            # wrong-size file instead of leaving it on
+                            # the phone (a retry uploads under a fresh
+                            # name and the bad file would linger
+                            # forever, looking like a finished upload).
+                            try:
+                                self.ftp.delete(final_name)
+                            except Exception:
+                                pass
                         raise IOError(f"提交后大小核验不一致：期望 {size}，实际 {final_size}")
                     if final_size is None:
                         self.last_upload_verified = False
@@ -2033,6 +2132,20 @@ class FTPConnection:
                             continue
                         raise IOError("服务器忽略续传且从零重试仍不一致")
                     if received != remote_size:
+                        # v8 P3-5: the check used the enqueue-time
+                        # listing size — if the remote file changed
+                        # between listing and download, correct bytes
+                        # failed verification. Re-probe SIZE first: a
+                        # live size equal to what arrived means the
+                        # download is complete after all (accept it);
+                        # SIZE unsupported (None) keeps the old path.
+                        live_size = self.remote_size(rel)
+                        if (live_size is not None
+                                and live_size == received):
+                            debug_log(f"下载大小核验：远端文件在列表后变为 "
+                                      f"{live_size} 字节，与已收一致，接受下载")
+                            self.last_download_verified = True
+                            break
                         # v5 §2.9: a size mismatch leaves a dirty temp
                         # behind; delete it and retry once from zero
                         # instead of letting the next run resume from
@@ -2180,11 +2293,35 @@ def _parse_list_line(line: str) -> Optional[RemoteFile]:
 
 class FTPConnectionManager:
     def __init__(self, devices: List[Device]):
-        self.connections = {d.id: FTPConnection(d) for d in devices}
+        # v8 P3-4(d): two devices sharing one id used to collapse into
+        # a single connection (the dict kept only the last one) with
+        # no warning — the second device was unreachable. Duplicates
+        # get a fresh id (the Device object itself is updated, so the
+        # UI's list and the manager stay in sync) and a warning is
+        # logged. ConfigManager.load() applies the same rule at parse
+        # time; this is the defence for devices built any other way.
+        self.connections = {}
+        for device in self._dedupe_devices(list(devices)):
+            self.connections[device.id] = FTPConnection(device)
         self.lock = threading.RLock()
+
+    @staticmethod
+    def _dedupe_devices(devices: List[Device]) -> List[Device]:
+        seen = set()
+        for device in devices:
+            if device.id in seen:
+                new_id = uuid.uuid4().hex[:12]
+                while new_id in seen:
+                    new_id = uuid.uuid4().hex[:12]
+                debug_log(f"设备 id 重复，已自动改 id: {device.id!r} -> "
+                          f"{new_id!r}（设备 {device.display_name}）")
+                device.id = new_id
+            seen.add(device.id)
+        return devices
 
     def update_devices(self, devices: List[Device]):
         with self.lock:
+            devices = self._dedupe_devices(list(devices))
             current, wanted = set(self.connections), {d.id for d in devices}
             for device_id in current - wanted:
                 self.connections[device_id].close()

@@ -222,6 +222,10 @@ class ConfigManager:
             "connect_timeout": CONNECT_TIMEOUT,
             "prefix_presets": DEFAULT_PREFIX_PRESETS.copy(),
             "theme_dark": False,
+            # v8 C-S5: completion sound, default off (both UIs read
+            # settings.get("completion_sound", False); save() keeps
+            # the key once written, so old files gain it on next save).
+            "completion_sound": False,
         }
 
     def _apply_settings(self, settings) -> None:
@@ -443,6 +447,12 @@ class ConfigManager:
                         # follow global); Device.__post_init__ clamps
                         # garbage to 0.
                         speed_limit_kbps=raw.get("speed_limit_kbps") or 0,
+                        # v8 M6 / S2: last seen IP + per-device
+                        # download folder; old files without them
+                        # load as "".
+                        last_seen_ip=str(raw.get("last_seen_ip") or ""),
+                        last_download_dir=str(
+                            raw.get("last_download_dir") or ""),
                     ))
                 except ValueError as exc:
                     # Audit #16: invalid device (bad suffix / port) is
@@ -451,6 +461,27 @@ class ConfigManager:
                     debug_log(f"跳过无效设备记录: {exc!r}")
             if skipped:
                 self.load_warning += f" 已跳过 {skipped} 条无效设备记录。"
+            # v8 P3-4(d): two devices sharing one id used to silently
+            # collapse into one connection (the second device was
+            # unreachable in the UI and in FTPConnectionManager). The
+            # duplicate keeps its settings but gets a fresh id, and
+            # the rename is reported so the user can tell the devices
+            # apart. FTPConnectionManager applies the same rule
+            # defensively for devices built without going through
+            # load().
+            seen_ids = set()
+            for dev in devices:
+                if dev.id in seen_ids:
+                    new_id = uuid.uuid4().hex[:12]
+                    while new_id in seen_ids:
+                        new_id = uuid.uuid4().hex[:12]
+                    self.load_warning += (
+                        f" 设备 {dev.display_name} 的 id 与另一台设备重复，"
+                        f"已自动改为 {new_id}。")
+                    debug_log(
+                        f"设备 id 重复，已自动改 id: {dev.id!r} -> {new_id!r}")
+                    dev.id = new_id
+                seen_ids.add(dev.id)
             if not devices and devices_key_present:
                 # v7 R7: the file HAD a devices list (explicitly empty
                 # or every entry invalid) but nothing usable came out
@@ -517,10 +548,65 @@ class ConfigManager:
                     "last_seen": d.last_seen,
                     "group": d.group, "pinned": d.pinned, "note": d.note,
                     "speed_limit_kbps": d.speed_limit_kbps,
+                    "last_seen_ip": d.last_seen_ip,
+                    "last_download_dir": d.last_download_dir,
                 } for d in devices],
             }
+            # v8 M8: rotate backups BEFORE overwriting, so a bad save
+            # (crash mid-write, disk full) can always be rolled back
+            # to one of the last three good copies. A failed rotation
+            # must never block the save itself.
+            self._rotate_backups()
             atomic_write_json(self.path, data)
             debug_log("配置已原子保存")
+
+    def _rotate_backups(self) -> None:
+        """v8 M8: devices.json -> .bak.1 -> .bak.2 -> .bak.3 (oldest
+        dropped). Only the current file is rotated; missing backups
+        are simply skipped."""
+        try:
+            if not self.path.exists():
+                return
+            for i in (3, 2, 1):
+                src = self.path.with_name(f"{self.path.name}.bak.{i}")
+                if not src.exists():
+                    continue
+                if i == 3:
+                    try:
+                        src.unlink()
+                    except OSError as exc:
+                        debug_log(f"删除旧备份失败 {src}: {exc}")
+                    continue
+                dst = self.path.with_name(f"{self.path.name}.bak.{i + 1}")
+                try:
+                    os.replace(src, dst)
+                except OSError as exc:
+                    debug_log(f"轮换备份失败 {src} -> {dst}: {exc}")
+            try:
+                os.replace(self.path,
+                           self.path.with_name(f"{self.path.name}.bak.1"))
+            except OSError as exc:
+                debug_log(f"备份当前配置失败: {exc}")
+        except Exception as exc:  # rotation must never break save()
+            debug_log(f"备份轮换异常（已忽略）: {exc}")
+
+    def find_usable_backup(self) -> Optional[Path]:
+        """v8 M8: newest backup (.bak.1 first) whose content parses
+        as a JSON object; None when no backup is usable. The caller
+        (UI) copies the returned file over devices.json and reloads —
+        this method only finds, never restores."""
+        for i in (1, 2, 3):
+            cand = self.path.with_name(f"{self.path.name}.bak.{i}")
+            try:
+                if not cand.exists():
+                    continue
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return cand
+                debug_log(f"备份 {cand.name} 顶层不是对象，已跳过")
+            except Exception as exc:
+                debug_log(f"备份 {cand.name} 不可用: {exc}")
+        return None
 
     def set_conflict_policy(self, policy: str) -> str:
         """Validate + store a conflict policy; returns the stored value."""

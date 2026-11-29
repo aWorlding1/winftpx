@@ -239,14 +239,66 @@ def remote_time_matches(value: str, local_mtime: float,
                for c in parse_remote_time_candidates(value))
 
 
+def compare_mtime(local_mtime: float, candidates: List[float],
+                  tolerance: float = 2.0) -> str:
+    """v8 A3: compare a local mtime against remote-mtime candidates.
+
+    A remote stamp may have been sent in UTC or in the server's local
+    wall clock, so one stamp yields up to two candidate true times
+    (see parse_remote_time_candidates). A verdict is only decisive
+    when EVERY candidate agrees with it:
+
+    - "same" — some candidate is within ``tolerance`` of local
+      (the v6/v7 equality rule: after a previous transfer the local
+      file's mtime was set from the same stamp, so it matches one
+      candidate exactly).
+    - "local_newer" — local is newer than the LATEST candidate.
+    - "remote_newer" — the EARLIEST candidate is newer than local.
+    - "ambiguous" — anything else: the candidates straddle local, so
+      neither side can be proven newer. Callers must NOT guess; the
+      safe fallback is to keep both copies (rename), never to
+      overwrite either side. An empty candidate list is ambiguous
+      too (mtime unreadable).
+
+    The timezone offset makes the ambiguous zone up to 8 h wide, so
+    a 1 h difference is genuinely undecidable — that is the point:
+    guessing "newer" from one reading is what overwrote a newer file
+    on the other side (v8 P1-3 / P2-1).
+    """
+    if not candidates:
+        return "ambiguous"
+    for cand in candidates:
+        if abs(cand - local_mtime) <= tolerance:
+            return "same"
+    latest = max(candidates)
+    earliest = min(candidates)
+    if local_mtime > latest + tolerance:
+        return "local_newer"
+    if earliest > local_mtime + tolerance:
+        return "remote_newer"
+    return "ambiguous"
+
+
 # ---------------------------------------------------------------- v5: error classification
 def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
     """Map a failure to (category, actionable hint) for the UI (v5 S6).
 
     Categories: "空间不足" / "权限" / "断线" / "超时" / "认证失败" /
-    "未知". Accepts an exception or a plain error string (the UI only
-    keeps the text). Matching is heuristic — the server's raw text is
-    always kept in task.error for the details dialog.
+    "忙碌" / "未知". Accepts an exception or a plain error string (the
+    UI only keeps the text). Matching is heuristic — the server's raw
+    text is always kept in task.error for the details dialog.
+
+    v8 P3-5: "忙碌" is its own category (the A-11 busy-wait raises
+    RuntimeError("连接正忙于传输"), which used to be misread as
+    "断线" because it contains "连接" — and retry_disconnected_failed
+    only retries "断线", so a busy failure was never retried as
+    "断线" either; is_transient_transfer_error still treats it as
+    transient, so the normal retry path is unaffected).
+    v8 P3-4(b): the "no space" phrases are matched only in the
+    reason part of the message (after the first ": ", else the whole
+    text) — a filename such as "no space.txt" before the colon must
+    not trigger "空间不足". The 552 reply-code regex and ENOSPC
+    errno are unchanged (already code-anchored, not text).
     """
     if isinstance(exc, str):
         text = exc
@@ -259,6 +311,8 @@ def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
     low = text.lower()
     if not isinstance(exc, str) and isinstance(exc, TransferCancelled):
         return ("未知", "任务已取消。")
+    if "连接正忙于传输" in text:
+        return ("忙碌", "另一路传输正在使用该连接，稍后会自动重试。")
     if is_uncertain:
         return ("未知", "服务器没有确认结果，请刷新远程列表核对后再决定是否重试。")
     if ("login incorrect" in low
@@ -269,9 +323,14 @@ def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
             # (start of line / after whitespace / after a colon).
             or re.search(r"(?:^|[\s:\(\[])5(?:30|31)(?![0-9])", text)):
         return ("认证失败", "请检查设备里填的 FTP 账号密码是否正确。")
-    if ("no space" in low or "disk full" in low
-            or "空间不足" in text or "存储空间不足" in text
-            or "quota exceeded" in low or err_no == errno.ENOSPC
+    # v8 P3-4(b): only the reason part (after the first ": ") can
+    # carry a "no space" verdict; the part before it is usually a
+    # filename or a reply code ("550 no space.txt: No such file").
+    reason = text.split(": ", 1)[1] if ": " in text else text
+    reason_low = reason.lower()
+    if ("no space" in reason_low or "disk full" in reason_low
+            or "空间不足" in reason or "存储空间不足" in reason
+            or "quota exceeded" in reason_low or err_no == errno.ENOSPC
             # v7 E: "552" as a bare substring also matched filenames
             # like file552.txt — only match it as an FTP reply code,
             # same pattern as "530" above.
@@ -437,7 +496,11 @@ def rename_with_rule(name: str, *, prefix: str = "", suffix: str = "",
     if find:
         stem = stem.replace(find, replace)
     if index is not None:
-        width = max(1, min(6, int(digits)))
+        try:
+            digits = int(digits)
+        except (TypeError, ValueError):
+            digits = 2
+        width = max(1, min(6, digits))
         stem = f"{stem}{int(index):0{width}d}"
     new = f"{prefix}{stem}{suffix}{ext}"
     return new or raw or "_"
@@ -446,9 +509,19 @@ def rename_with_rule(name: str, *, prefix: str = "", suffix: str = "",
 def normalise_remote_rel_path(path: str, remote_root: str = "") -> str:
     """Normalise any remote path to a '/'-separated path relative to
     the remote root. Strips a leading remote-root prefix and leading
-    '/', collapses '.' segments, and rejects '..' (returns "" for an
-    empty / root path). Used by upload / delete / list_recursive so a
-    crafted name can never escape REMOTE_ROOT."""
+    '/', collapses '.' segments, and returns "" for an empty / root
+    path. Used by upload / delete / list_recursive so a crafted name
+    can never escape REMOTE_ROOT.
+
+    v8 P3-4(a): a ".." segment now raises ValueError instead of
+    silently returning "" (which callers treated as the remote root
+    — a crafted name could land a file at the root, or a listing
+    could silently show the root). Callers that normalise
+    server-supplied or queue data must catch ValueError and skip
+    that item (transfer.enqueue_uploads / enqueue_downloads /
+    _expand_download_dir do so); direct user actions (rename / move)
+    let it surface as a validation error.
+    """
     raw = str(path or "").replace("\\", "/").strip()
     if remote_root:
         root = remote_root.strip("/").strip()
@@ -463,6 +536,6 @@ def normalise_remote_rel_path(path: str, remote_root: str = "") -> str:
         if part in ("", "."):
             continue
         if part == "..":
-            return ""  # refuse traversal outright; caller treats as root
+            raise ValueError(f"远程路径含 '..'，拒绝处理：{path!r}")
         parts.append(part)
     return "/".join(parts)

@@ -113,6 +113,52 @@ v7 changes:
   getattr fallbacks where the core has not landed yet; where a
   contract is absent the UI degrades to the v6 behaviour and says
   so instead of failing.
+
+v8 changes:
+- U-P1-1: _enqueue_downloads catches the engine's ValueError
+  ("本地空间不足") instead of letting it escape the button callback
+  with no feedback; the up-front check also counts pending downloads
+  in the same target folder, and the target folder is only mkdir'd
+  after a successful enqueue.
+- U-P1-2 (same root as Qt): upload/download entries have a re-entry
+  guard, so a double-click can no longer enqueue the same row twice.
+- U-P1-3: the trash size-cap field clamps to [0, 100] GB (0 = no
+  limit) instead of [0.1, 100], so saving settings no longer rewrites
+  "unlimited" into ~100 MB and prunes backups the user wanted kept.
+- U-P1-4: _save_config_now also writes the last_download_dir
+  attribute (ConfigManager.save() rebuilds settings from attributes),
+  so the chosen download folder survives a restart.
+- U-P2-1: stall timeout range is 1-600 (core's clamp), not 5-300.
+- U-P2-2: _save_config_now returns whether the save succeeded; the
+  settings dialog says so plainly when the corrupt-config guard
+  refuses the write instead of toasting "已保存".
+- U-P2-3: the trash restore callback checks the dialog still exists
+  before touching its widgets.
+- M1: failed/paused queue rows can be retargeted to another checked
+  device (engine.retarget_task); M2: a device coming back online
+  re-lists the remote folder when it is the active device; M3: one
+  click cleans empty remote folders (leaf-only, confirmed first);
+  M4: the device panel has a search box (name/note/group); M5: scan
+  results mark devices first seen in this session as "新发现"; M6:
+  devices remember last_seen_ip and flag "IP 已变", with a one-click
+  update in the device dialog; M7: the device dialog can probe ports
+  2121/21 for the typed IP; M8: on startup, when the main config
+  failed to load but a backup is usable, the user is asked (after
+  the window shows) whether to restore from it; M9: a remote listing
+  that fails with a transient error is quietly retried once; M10:
+  the queue can be exported to / imported from a JSON list
+  (no passwords, missing local files become "待注意" rows).
+- S1: a paused row whose server temp is about to expire is marked
+  "断点将失效" and resuming asks first; S2: downloads prefer the
+  device's own last_download_dir; S3: the status area shows the
+  total size of the checked remote items; S5: the completion bell
+  is now settings["completion_sound"] (default off); S6: the
+  settings dialog is grouped into 传输 / 界面 / 回收站 tabs
+  (entry order preserved so the v7 smoke test still addresses the
+  same fields by index); S7: scan results show "上次在线" for
+  devices already in the library; S9: startup phases are timed
+  and logged (no lazy loading added — nothing measured as a
+  bottleneck).
 """
 from __future__ import annotations
 
@@ -122,6 +168,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -134,17 +181,18 @@ from typing import Dict, List, Optional, Tuple
 
 from .. import utils as utils_module
 from ..config import ConfigManager, LOCAL_ROOT, REMOTE_ROOT, atomic_write_json
-from ..ftp_client import FTPConnectionManager
+from ..ftp_client import FTPConnection, FTPConnectionManager
 from ..history import HistoryManager
 from ..logging_setup import debug_log
 from ..models import Device, LocalFileItem, RemoteFile, TransferTask
 from ..theme import FONT_FAMILY, palette
 from ..transfer import TransferEngine
+from .. import lan_scan as lan_scan_module
 from ..lan_scan import default_prefix_for_local_ip, scan_lan_ftp
 from ..utils import (
     classify_error, compact_error, display_error, format_eta, format_size,
     format_speed, get_file_type, format_remote_time, format_percent,
-    normalise_path_key, rename_with_rule,
+    normalise_path_key, normalise_remote_rel_path, rename_with_rule,
 )
 
 
@@ -188,7 +236,8 @@ DOC_EXTS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
             ".txt", ".md"}
 # v7 D-P2-7: new settings ranges, kept in sync with the v7 core
 # contract (trash_max_age_days 0 = never expire, trash_max_total_bytes
-# in bytes, stall_timeout_seconds 5-300).
+# in bytes, stall_timeout_seconds 1-600 — v8 U-P2-1 aligns the UI with
+# the core's 1-600 clamp; the old 5-300 silently rewrote hand-set values).
 TRASH_MAX_AGE_DAYS_DEFAULT = 30
 TRASH_MAX_TOTAL_BYTES_DEFAULT = 2 * 1024 ** 3
 STALL_TIMEOUT_SECONDS_DEFAULT = 30
@@ -324,6 +373,11 @@ def show_error_details(root, title: str, short: str, full: str):
 
 class TkApp:
     def __init__(self, root: tk.Tk, config_manager: ConfigManager, data_dir: Path):
+        # v8 S9: time the startup phases (build UI / restore queue /
+        # first scan) and log them; no lazy loading is added unless
+        # a phase actually measures as a bottleneck.
+        self._startup_t0 = time.perf_counter()
+        self._startup_marks: Dict[str, float] = {}
         self.root = root
         self.config_manager = config_manager
         self.data_dir = Path(data_dir)
@@ -431,8 +485,16 @@ class TkApp:
         # already auto-retried after coming back online.
         self._stale_temp_swept: set = set()
         # v6 M10: play a bell when a batch finishes (settings toggle).
-        self._completion_bell = bool(
-            config_manager.settings.get("completion_bell", True))
+        # v8 S5: the toggle is now settings["completion_sound"],
+        # default off. A v6/v7 install that explicitly set the old
+        # "completion_bell" keeps its choice (the old key defaulted
+        # to True, so only an explicit value is honoured here).
+        _sound = config_manager.settings.get("completion_sound")
+        if _sound is None:
+            _sound = config_manager.settings.get("completion_bell")
+        self._completion_sound = bool(_sound) if _sound is not None else False
+        # Old name kept as an alias; both are written on save.
+        self._completion_bell = self._completion_sound
         # v6 S2: recent LAN scan prefixes (most recent first, max 3).
         self._scan_prefix_history = list(
             config_manager.settings.get("scan_prefix_history") or [])
@@ -466,6 +528,21 @@ class TkApp:
         self._trash_busy = False
         # v7 S1: cached per-device free space (bytes, None = unknown).
         self._free_space_bytes: Optional[int] = None
+        # v8 M5: device ids first seen by a scan in this session
+        # ("新发现" — session-only, gone after restart); M5/M7 scan
+        # state: (host, port) pairs already in the library when the
+        # current scan started.
+        self._scan_new_device_ids: set = set()
+        self._lan_scan_known: set = set()
+        # v8 U-P1-2: re-entry guards for the upload/download entries
+        # (a double-click must not enqueue the same row twice).
+        self._upload_guard = False
+        self._download_guard = False
+        # v8 S3: checked-remote total size label (created in _build_ui).
+        self._checked_size_var: Optional[tk.StringVar] = None
+        self._checked_size_measuring = False
+        # v8 U-P2-2: last config-save error text ("" = last save ok).
+        self._last_save_error = ""
 
         root.title("Windows FTP 文件传输  (Tk 兼容模式 — 未安装 PySide6)")
         root.geometry("1360x880")
@@ -480,14 +557,26 @@ class TkApp:
         LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
         self._setup_style()
         self._build_ui()
+        self._startup_marks["build_ui_ms"] = (
+            time.perf_counter() - self._startup_t0) * 1000
         self._restore_column_widths()
         self._rebuild_device_rows()
         self._restore_queue_from_disk()
+        self._startup_marks["restore_queue_ms"] = (
+            time.perf_counter() - self._startup_t0) * 1000
         self._cleanup_local_stale_temps()  # v6 M1: local *.uploading leftovers
         self._update_summary()
         self._update_empty_states()
         if config_manager.load_warning:
             messagebox.showwarning("配置恢复", config_manager.load_warning)
+        # v8 M8: offer a backup restore only after the window is up
+        # (never a modal during construction — smoke tests must not
+        # be blocked by it).
+        self.root.after_idle(self._maybe_offer_config_restore)
+        debug_log(
+            "启动耗时：建界面 "
+            f"{self._startup_marks['build_ui_ms']:.0f}ms，"
+            f"恢复队列 {self._startup_marks['restore_queue_ms']:.0f}ms")
         self._schedule_after(300, self.scan_all_devices)
         self._schedule_after(30000, self._auto_refresh_tick)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -518,14 +607,74 @@ class TkApp:
         self._cancel_after_id("_save_after_id")
         self._save_after_id = self.root.after(500, self._save_config_now)
 
-    def _save_config_now(self):
+    def _save_config_now(self) -> bool:
+        """Save devices + settings now. Returns False when the save
+        was refused (v8 U-P2-2: the corrupt-config guard) so callers
+        can say so instead of toasting "已保存"."""
         self._save_after_id = None
         try:
             self.config_manager.settings["last_dir"] = self._last_dir
+            # v8 U-P1-4: ConfigManager.save() rebuilds settings from
+            # its attributes — writing only the dict (as v7 did) is
+            # overwritten by the stale attribute on save. Sync the
+            # attribute first, like Qt's _save_config_now does.
+            if hasattr(self.config_manager, "last_download_dir"):
+                try:
+                    self.config_manager.last_download_dir = self._last_download_dir
+                except Exception:
+                    pass
             self.config_manager.save(self.devices)
         except Exception as exc:
             debug_log(f"配置保存失败: {exc!r}")
+            self._last_save_error = str(exc)
+            self._save_queue_now()
+            return False
+        self._last_save_error = ""
         self._save_queue_now()
+        return True
+
+    def _maybe_offer_config_restore(self):
+        """v8 M8: the main config file could not be read at startup
+        and a rotated backup exists — offer to restore it. Runs via
+        root.after_idle, i.e. only after the main window is showing;
+        never a modal during construction (smoke tests must not be
+        blocked by it). When the v8 core contract
+        ConfigManager.find_usable_backup() is missing, nothing is
+        offered."""
+        warning = getattr(self.config_manager, "load_warning", "") or ""
+        if not warning:
+            return
+        finder = getattr(self.config_manager, "find_usable_backup", None)
+        if not callable(finder):
+            return  # CORE-PENDING: the core has not landed this yet
+        try:
+            backup = finder()
+        except Exception as exc:
+            debug_log(f"查找配置备份失败: {exc!r}")
+            return
+        if not backup:
+            return
+        if not messagebox.askyesno(
+                "配置损坏，是否用备份恢复",
+                f"主配置文件读不出来（{warning}），但找到一个可用的备份：\n"
+                f"{backup}\n\n用备份恢复吗？选“否”则继续用当前配置。",
+                parent=self.root):
+            return
+        try:
+            shutil.copy2(str(backup), str(self.config_manager.path))
+        except Exception as exc:
+            messagebox.showerror("恢复失败", f"复制备份失败：{exc}", parent=self.root)
+            return
+        try:
+            # load() RETURNS the device list (there is no
+            # config_manager.devices attribute).
+            self.devices = list(self.config_manager.load())
+            self.connections.update_devices(self.devices)
+            self._rebuild_device_rows()
+            self._notify("已用备份恢复配置")
+        except Exception as exc:
+            messagebox.showerror("恢复失败", f"备份文件也读不出来：{exc}",
+                                 parent=self.root)
 
     def _save_queue_now(self):
         """v5 M2: persist pending + paused tasks (engine hook)."""
@@ -757,6 +906,10 @@ class TkApp:
             else:
                 item.status = "pending"
             self.local_files.append(item)
+            # v8 S1: a restored paused row may already be near its
+            # temp expiry — check it (worker thread, no FTP on UI).
+            if item.status == "paused":
+                self._check_paused_temp_expiry(item)
         if groups:
             self._rebuild_queue_table()
         if restored or missing:
@@ -788,6 +941,9 @@ class TkApp:
             label = next((l for l, v in CONFLICT_POLICIES if v == override), "")
             if label:
                 text += f" · {label}"  # v6 M7: per-task policy override
+        # v8 S1: the resume point on the phone is about to expire.
+        if item.status == "paused" and getattr(item, "temp_expiring", False):
+            text += " · 断点将失效"
         return text
 
     def _device_offline_text(self, device: Optional[Device]) -> str:
@@ -1097,6 +1253,17 @@ class TkApp:
             side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
         ttk.Button(ie, text="导出设备", command=self._export_devices).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+        # v8 M4: filter the device list by name / note / group.
+        # Filtering only hides rows — device_vars and the active
+        # device are never dropped (see _rebuild_device_rows).
+        dsearch = ttk.Frame(device_panel, style="Card.TFrame")
+        dsearch.pack(fill=tk.X, pady=(0, 7))
+        ttk.Label(dsearch, text="搜索", style="CardTitle.TLabel").pack(side=tk.LEFT)
+        self._device_search_var = tk.StringVar(value="")
+        ttk.Entry(dsearch, textvariable=self._device_search_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+        self._device_search_var.trace_add(
+            "write", lambda *a: self._rebuild_device_rows())
         self.device_empty_label = ttk.Label(
             device_panel, text="还没有设备 — 点 + 添加一台手机。\n先在手机上打开 FTP 服务，再点“扫描设备”。",
             style="CardTitle.TLabel", wraplength=220, justify=tk.LEFT)
@@ -1138,6 +1305,9 @@ class TkApp:
         ttk.Button(qhead, text="重试", command=self.retry_failed_local_files).pack(side=tk.RIGHT, padx=2)
         ttk.Button(qhead, text="全部继续", command=self._resume_all_tasks).pack(side=tk.RIGHT, padx=2)
         ttk.Button(qhead, text="全部暂停", command=self._pause_all_tasks).pack(side=tk.RIGHT, padx=2)
+        # v8 M10: export / import the pending queue as JSON.
+        ttk.Button(qhead, text="导出清单", command=self._export_queue_manifest).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(qhead, text="导入清单", command=self._import_queue_manifest).pack(side=tk.RIGHT, padx=2)
         self.queue_summary_var = tk.StringVar(value="将文件加入队列后，勾选项目并发送到已选设备。")
         ttk.Label(queue_frame, textvariable=self.queue_summary_var, style="Subtitle.TLabel").pack(anchor=tk.W)
         ttk.Label(queue_frame, text="点整行即可勾选 / 取消勾选；双击打开文件所在位置。",
@@ -1216,20 +1386,34 @@ class TkApp:
         ttk.Button(crumb, text="回收站", command=self._open_trash_dialog).pack(side=tk.LEFT, padx=6)
         ttk.Button(crumb, text="清理过期临时文件",
                    command=self._cleanup_remote_stale_temps).pack(side=tk.LEFT, padx=6)
+        # v8 M3: one click cleans empty remote folders (leaf-only).
+        ttk.Button(crumb, text="清理空文件夹",
+                   command=self._clean_empty_folders).pack(side=tk.LEFT, padx=6)
         # v6 D-12: the breadcrumb is clickable segments, not a label.
         self.crumb_seg_frame = ttk.Frame(crumb, style="Card.TFrame")
         self.crumb_seg_frame.pack(side=tk.LEFT, padx=(6, 0), fill=tk.X, expand=True)
         self.crumb_var = tk.StringVar(value=f"远程：{REMOTE_ROOT}")
         rctx = ttk.Frame(remote_frame, style="Card.TFrame")
-        rctx.pack(fill=tk.X, pady=(4, 6))
+        rctx.pack(fill=tk.X, pady=(4, 0))
         ttk.Label(rctx, text=f"远程目录：{REMOTE_ROOT}", style="CardTitle.TLabel").pack(side=tk.LEFT)
         # v6 S1: free space on the phone ("未知" when unreadable).
         self.free_space_var = tk.StringVar(value=self._free_space_text)
         ttk.Label(rctx, textvariable=self.free_space_var,
                   style="CardTitle.TLabel").pack(side=tk.LEFT, padx=(10, 0))
-        ttk.Label(rctx, text="搜索", style="CardTitle.TLabel").pack(side=tk.RIGHT, padx=(6, 3))
+        # v8 S3: total size of the checked remote items.
+        self._checked_size_var = tk.StringVar(value="")
+        ttk.Label(rctx, textvariable=self._checked_size_var,
+                  style="CardTitle.TLabel").pack(side=tk.LEFT, padx=(10, 0))
+        # v8: the search row used to share rctx with the (long)
+        # remote-dir + free-space labels — at the fixed 1360x880
+        # window the row needed ~875px but got ~434px, so the search
+        # entry was squeezed to 1x1 and unmapped (Ctrl+F could not
+        # focus it; caught by the v7 smoke test). Its own row now.
+        rctx2 = ttk.Frame(remote_frame, style="Card.TFrame")
+        rctx2.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(rctx2, text="搜索", style="CardTitle.TLabel").pack(side=tk.RIGHT, padx=(6, 3))
         self.search_var = tk.StringVar(value="")
-        search_entry = ttk.Entry(rctx, textvariable=self.search_var, width=16)
+        search_entry = ttk.Entry(rctx2, textvariable=self.search_var, width=16)
         search_entry.pack(side=tk.RIGHT)
         self.search_entry = search_entry  # v7 C-S9: Ctrl+F focuses it
         self.search_var.trace_add("write", lambda *a: self._debounce_search())
@@ -1238,19 +1422,19 @@ class TkApp:
         # _search_recursive_var everywhere else — the toggle crashed
         # with AttributeError; v7 unifies on the underscored name.)
         self._search_recursive_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(rctx, text="搜全部子目录",
+        ttk.Checkbutton(rctx2, text="搜全部子目录",
                         variable=self._search_recursive_var,
                         command=self._on_search_mode_changed).pack(side=tk.RIGHT, padx=(6, 0))
         # v7 C-S7: also match the file's relative path, not just its name.
         self.search_match_path_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(rctx, text="含路径",
+        ttk.Checkbutton(rctx2, text="含路径",
                         variable=self.search_match_path_var,
                         command=self._on_search_match_path_changed).pack(side=tk.RIGHT, padx=(6, 0))
         # v7 C-S3: filter the remote listing by file type (stacks
         # with the search box).
         self._remote_type_var = tk.StringVar(value="")
         type_filter = ttk.Combobox(
-            rctx, textvariable=self._remote_type_var, state="readonly",
+            rctx2, textvariable=self._remote_type_var, state="readonly",
             values=[label for label, _ in REMOTE_TYPE_FILTERS], width=9)
         type_filter.pack(side=tk.RIGHT, padx=(6, 0))
         type_filter.set("全部类型")
@@ -1403,16 +1587,24 @@ class TkApp:
         saved_active = self.active_device_id
         for child in self.device_list_frame.winfo_children():
             child.destroy()
-        self.device_vars.clear()
         self.device_rows.clear()
+        # v8 M4: the search filter hides rows but must NOT drop their
+        # selection state — device_vars are kept for every device
+        # (reused when the row comes back), only the rows are rebuilt.
         # v6 S3: pinned devices first, then by group, then by name.
         def _device_sort_key(device):
             pinned = 0 if device.pinned else 1
             group = device.group or ""
             return (pinned, group.lower(), device.display_name.lower())
         for device in sorted(self.devices, key=_device_sort_key):
-            var = tk.BooleanVar(value=saved_selection.get(device.id, False))
-            self.device_vars[device.id] = var
+            if not self._device_matches_search(device):
+                continue
+            var = self.device_vars.get(device.id)
+            if var is None:
+                var = tk.BooleanVar(value=saved_selection.get(device.id, False))
+                self.device_vars[device.id] = var
+            else:
+                var.set(saved_selection.get(device.id, var.get()))
             row = ttk.Frame(self.device_list_frame, style="Card.TFrame")
             row.pack(fill=tk.X, pady=3)
             # The Checkbutton is a visual indicator only: its built-in
@@ -1470,13 +1662,52 @@ class TkApp:
         """v6 S3: "[group] name" with a pin marker when pinned."""
         group = device.group or ""
         pin = "📌 " if device.pinned else ""
-        return f"{pin}[{group}] {device.display_name}" if group \
+        text = f"{pin}[{group}] {device.display_name}" if group \
             else f"{pin}{device.display_name}"
+        # v8 M5: devices first seen by a scan in this session keep
+        # their "新发现" mark until the app restarts.
+        if device.id in getattr(self, "_scan_new_device_ids", set()):
+            text += " · 新发现"
+        return text
 
     def _device_display_address(self, device: Device) -> str:
         note = device.note or ""
         addr = f"{device.host} : {device.port}"
+        # v8 M6: the configured IP no longer matches the IP the
+        # device was last seen online at — say so on the row instead
+        # of silently failing to connect.
+        last_ip = getattr(device, "last_seen_ip", "") or ""
+        if last_ip and last_ip != device.host:
+            addr += f" · IP 已变（上次 {last_ip}）"
         return f"{addr} · {note}" if note else addr
+
+    def _note_device_seen(self, device: Device):
+        """v8 M6: a successful probe / listing proves this device is
+        online at its current IP. Record the time and the IP (the
+        IP-changed flag in _device_display_address compares against
+        it). Harmless when the core has not landed last_seen_ip yet:
+        the attribute is set on the object and persisted once the
+        core adds it to the saved dict (same pattern as v7
+        speed_limit_kbps)."""
+        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        try:
+            setattr(device, "last_seen_ip", device.host)
+        except Exception:
+            pass
+        self._refresh_device_row(device)
+        self._save_config_debounced()
+
+    def _device_matches_search(self, device: Device) -> bool:
+        """v8 M4: device-panel search (name / note / group)."""
+        query = ""
+        var = getattr(self, "_device_search_var", None)
+        if var is not None:
+            query = var.get().strip().lower()
+        if not query:
+            return True
+        hay = " ".join([device.display_name, device.note or "",
+                        device.group or "", device.host]).lower()
+        return query in hay
 
     def _refresh_device_row(self, device: Device):
         row = self.device_rows.get(device.id)
@@ -1558,6 +1789,35 @@ class TkApp:
             self._probing.add(device.id)
             self._set_device_status(device.id, "● 连接中…")
             threading.Thread(target=self._probe_device, args=(device,), daemon=True).start()
+
+    def _probe_ftp_ports(self, host: str) -> List[Tuple[int, Tuple[bool, str]]]:
+        """v8 M7: try 2121 then 21 for one host. Prefers the v8 core
+        contract lan_scan.probe_ftp_port(host, port) -> (ok, banner);
+        older cores fall back to a raw socket connect + greeting read
+        (only "220" counts as an FTP server). Returns
+        [(port, (ok, message)), ...] in try order."""
+        results: List[Tuple[int, Tuple[bool, str]]] = []
+        probe = getattr(lan_scan_module, "probe_ftp_port", None)
+        for port in (2121, 21):
+            if callable(probe):
+                try:
+                    ok, banner = probe(host, port)
+                    results.append((port, (bool(ok), str(banner or ""))))
+                    continue
+                except Exception as exc:
+                    results.append((port, (False, compact_error(exc))))
+                    continue
+            try:
+                with socket.create_connection((host, port), timeout=2.0) as sock:
+                    sock.settimeout(2.0)
+                    greeting = sock.recv(256).decode("utf-8", "replace").strip()
+                if greeting.startswith("220"):
+                    results.append((port, (True, greeting)))
+                else:
+                    results.append((port, (False, f"无 220 问候：{greeting[:40]}")))
+            except Exception as exc:
+                results.append((port, (False, compact_error(exc))))
+        return results
 
     def _probe_single_device(self, device: Device):
         """Probe one device (used after saving it in the device
@@ -1666,6 +1926,97 @@ class TkApp:
         self._probing.add(device.id)
         self._set_device_status(device.id, "● 连接中…")
         threading.Thread(target=self._probe_device, args=(device,), daemon=True).start()
+
+    # -- clean empty remote folders (v8 M3) ---------------------------------
+    def _clean_empty_folders(self):
+        """List the empty folders under the current remote directory
+        and ask before deleting them. FTP I/O runs in a worker
+        thread; the confirm dialog runs on the GUI thread."""
+        if not self.active_device_id:
+            messagebox.showwarning("没有当前设备", "请先选择一个在线设备。")
+            return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        if not device:
+            return
+        self.status_var.set("正在查找空文件夹……")
+        rel = self._remote_rel_to_root(self.current_remote_dir)
+
+        def _run():
+            try:
+                folders = self._find_empty_folders(device, rel)
+            except Exception as exc:
+                debug_log(f"查找空文件夹失败: {exc!r}")
+                self.dispatcher.post(
+                    lambda ex=exc: messagebox.showerror(
+                        "查找失败", f"查找空文件夹失败：{compact_error(ex)}",
+                        parent=self.root))
+                return
+            self.dispatcher.post(lambda fs=folders, d=device: self._confirm_clean_empty_folders(d, fs))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _find_empty_folders(self, device: Device, rel: str) -> List[str]:
+        """v8 M3: leaf-empty folders under rel (relative to
+        REMOTE_ROOT). Prefers the v8 core contract
+        conn.find_empty_folders(rel); older cores fall back to a
+        manual walk with list_files. A folder counts as empty only
+        when it holds no files and no subfolders — a parent of an
+        empty folder is NOT empty itself (delete the leaves, run
+        again for the parent)."""
+        conn = self._conn_for(device.id)
+        if conn is None:
+            raise RuntimeError("设备未连接")
+        finder = getattr(conn, "find_empty_folders", None)
+        if callable(finder):
+            return [str(x) for x in (finder(rel) or [])]
+        return self._find_empty_folders_fallback(conn, rel)
+
+    def _find_empty_folders_fallback(self, conn, rel: str) -> List[str]:
+        """Manual walk for cores without find_empty_folders:
+        list_files is called per directory (list_recursive only
+        returns files, so it cannot see empty folders at all)."""
+        empty: List[str] = []
+
+        def _walk(dir_rel: str):
+            try:
+                entries = conn.list_files(
+                    REMOTE_ROOT + (dir_rel + "/" if dir_rel else ""))
+            except Exception as exc:
+                debug_log(f"列出 {dir_rel or '根目录'} 失败: {exc!r}")
+                return
+            subdirs = [e for e in entries if e.is_dir]
+            files = [e for e in entries if not e.is_dir]
+            if not subdirs and not files and dir_rel:
+                empty.append(dir_rel)
+                return
+            for sub in subdirs:
+                sub_rel = f"{dir_rel}/{sub.name}" if dir_rel else sub.name
+                _walk(sub_rel)
+
+        _walk(rel)
+        return empty
+
+    def _confirm_clean_empty_folders(self, device: Device, folders: List[str]):
+        if not folders:
+            messagebox.showinfo("没有空文件夹", "当前目录下没有空文件夹。",
+                                parent=self.root)
+            self.status_var.set("就绪")
+            return
+        shown = "\n".join(f"· {f}" for f in folders[:20])
+        extra = f"\n……等共 {len(folders)} 个" if len(folders) > 20 else ""
+        if not messagebox.askyesno(
+                "清理空文件夹",
+                f"找到 {len(folders)} 个空文件夹，只删这些空目录，"
+                f"非空目录绝不动：\n{shown}{extra}\n\n确定删除吗？",
+                parent=self.root):
+            self.status_var.set("就绪")
+            return
+        # Delete via the engine (worker thread, result via
+        # on_remote_operation, which refreshes the listing when done).
+        entries = [RemoteFile(name=f.rsplit("/", 1)[-1], rel_path=f, is_dir=True)
+                   for f in folders]
+        self.status_var.set(f"正在删除 {len(folders)} 个空文件夹……")
+        self.engine.delete_remote_files(device, entries)
 
     # -- LAN scan (v4) ------------------------------------------------------
     def _open_lan_scan_dialog(self):
@@ -1814,6 +2165,9 @@ class TkApp:
         self.config_manager.settings["scan_port_history"] = \
             list(self._scan_port_history)
         self._save_config_debounced()
+        # v8 M5: snapshot the (host, port) pairs already in the
+        # library — anything not in this set is "新发现" this scan.
+        self._lan_scan_known = {(d.host, d.port) for d in self.devices}
         threading.Thread(target=self._run_lan_scan_multi,
                          args=(prefixes, ports), daemon=True).start()
 
@@ -1896,11 +2250,16 @@ class TkApp:
         state["seen"].add(key)
         existing = next((d for d in self.devices
                          if d.host == host and d.port == port), None)
+        line_suffix = ""
         if existing is not None:
             # Same host:port — update status/port, never a duplicate.
+            # v8 S7: the scan line shows when this device was last
+            # seen before this scan (captured before the update).
+            previous_seen = getattr(existing, "last_seen", "") or ""
+            if previous_seen:
+                line_suffix = f" · 上次在线 {previous_seen}"
             existing.port = port
-            existing.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-            self._refresh_device_row(existing)
+            self._note_device_seen(existing)  # v8 M6: last_seen + IP
             self._set_device_status(existing.id, "● 在线")
         else:
             last = host.rsplit(".", 1)[-1] if "." in host else ""
@@ -1921,12 +2280,16 @@ class TkApp:
                 # the scan finishes (see _lan_scan_done).
                 state.setdefault("new_devices", []).append(device)
                 state["dirty"] = True
+                # v8 M5: not in the pre-scan snapshot — new this run.
+                self._scan_new_device_ids.add(device.id)
+                line_suffix = " · 新发现"
                 self._set_device_status(device.id, "● 在线")
         state["found"] += 1
         self._update_lan_scan_status()
         if self._lan_scan_win is not None and self._lan_scan_win.winfo_exists():
             self._lan_scan_list.insert(
-                tk.END, f"{host}:{port}" + (f" — {banner}" if banner else ""))
+                tk.END, f"{host}:{port}" + (f" — {banner}" if banner else "")
+                + line_suffix)
             self._lan_scan_list.see(tk.END)
         self._update_summary()
 
@@ -2001,9 +2364,9 @@ class TkApp:
     def _on_probe_ok(self, device: Device):
         was_offline = self.device_status.get(device.id, "") != "● 在线"
         self._set_device_status(device.id, "● 在线")
-        # v5 M9: remember when this device was last seen online.
-        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        self._save_config_debounced()
+        # v5 M9 / v8 M6: remember when (and at which IP) this device
+        # was last seen online.
+        self._note_device_seen(device)
         if not device.name:
             conn = self._conn_for(device.id)
             if conn is not None:
@@ -2052,10 +2415,17 @@ class TkApp:
     def _on_auto_refresh_ok(self, device: Device):
         was_offline = self.device_status.get(device.id, "") != "● 在线"
         self._set_device_status(device.id, "● 在线")
-        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        self._save_config_debounced()
+        self._note_device_seen(device)
         self._maybe_auto_resume(device, was_offline)  # v6 M9
         self._sweep_stale_temps(device)  # v6 M1
+        # v8 M2: a device that just came back online re-lists the
+        # remote folder when it is the active device — no more
+        # staring at "加载失败" and pressing F5 by hand. Other
+        # devices are left alone, and an active remote search is
+        # not yanked away either.
+        if (was_offline and device.id == self.active_device_id
+                and not self._remote_search_active):
+            self.refresh_active_device()
 
     def _update_summary(self):
         # "上次在线" contains "在线" — only an exact "● 在线" counts.
@@ -2177,11 +2547,28 @@ class TkApp:
         threading.Thread(target=self._list_remote_worker,
                          args=(device, remote_dir), daemon=True).start()
 
+    def _is_transient_list_error(self, exc: Exception) -> bool:
+        """v8 M9: is this listing failure worth one quiet retry?
+        Only "断线" / "超时" (a control connection that hiccuped)
+        — auth / permission failures are shown at once."""
+        category, _hint = self._classify_failure(str(exc))
+        return category in ("断线", "超时")
+
     def _list_remote_worker(self, device: Device, remote_dir: str):
         try:
             conn = self._conn_for(device.id)
             started = time.perf_counter()
-            files = self._list_remote_dir(conn, remote_dir)
+            try:
+                files = self._list_remote_dir(conn, remote_dir)
+            except Exception as exc:
+                # v8 M9: a transient failure gets one quiet retry
+                # before the user ever sees "加载失败".
+                if self._is_transient_list_error(exc):
+                    self.dispatcher.post(
+                        lambda: self.status_var.set("远程列表加载失败，正在重试…"))
+                    files = self._list_remote_dir(conn, remote_dir)
+                else:
+                    raise
             elapsed = (time.perf_counter() - started) * 1000
             # v6 S1: probe free space on the same trip (best effort;
             # unreadable means "未知", never a made-up number).
@@ -2264,10 +2651,9 @@ class TkApp:
         self._rebuild_remote_table()
         self.status_var.set(f"{device.display_name} · {len(files)} 个项目 · {elapsed_ms:.0f} ms")
         self._set_device_status(device.id, "● 在线")
-        # v6 P2-7: a successful listing also proves the device is
-        # online — record last_seen here too (Qt already did; Tk did not).
-        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        self._save_config_debounced()
+        # v6 P2-7 / v8 M6: a successful listing also proves the
+        # device is online — record when (and at which IP) here too.
+        self._note_device_seen(device)
         # v6 S1: free space, or "未知" when the server cannot say.
         if isinstance(free_space, (int, float)) and free_space >= 0:
             self._free_space_text = f"手机剩余空间：{format_size(free_space)}"
@@ -2310,6 +2696,78 @@ class TkApp:
                                           "文件夹" if f.is_dir else get_file_type(f.name)),
                                   tags=tags)
         self._update_empty_states()
+        self._update_checked_size()  # v8 S3
+
+    def _update_checked_size(self):
+        """v8 S3: show the total size of the checked remote items in
+        the status area. Folder sizes come from the cache only here
+        (measuring needs FTP I/O); unmeasured folders show
+        "正在统计…" and are measured in a worker thread, which posts
+        back here when done."""
+        var = getattr(self, "_checked_size_var", None)
+        if var is None:
+            return
+        checked = self._checked_remote_files()
+        if not checked:
+            var.set("")
+            return
+        conn = self._conn_for(self.active_device_id) \
+            if self.active_device_id else None
+        total = 0
+        approx = False
+        unmeasured = []
+        for f in checked:
+            if f.is_dir:
+                rel = self._remote_rel_to_root(self._remote_full_path_for(f))
+                measured = (self._folder_size(conn, rel, fetch=False)
+                            if conn is not None else None)
+                if measured is None:
+                    unmeasured.append((f, rel))
+                    approx = True
+                else:
+                    total += measured[0]
+                    if measured[1]:
+                        approx = True
+            else:
+                total += int(f.size or 0)
+        if unmeasured:
+            var.set(f"已勾选 {len(checked)} 项 · 合计"
+                    f"{'约 ' if approx else ''}{format_size(total)}（正在统计…）")
+            if not self._checked_size_measuring:
+                self._checked_size_measuring = True
+                threading.Thread(
+                    target=self._measure_checked_folders,
+                    args=([rel for _f, rel in unmeasured],),
+                    daemon=True).start()
+        else:
+            var.set(f"已勾选 {len(checked)} 项 · 合计"
+                    f"{'约 ' if approx else ''}{format_size(total)}")
+
+    def _measure_checked_folders(self, rels: List[str]):
+        """v8 S3 worker: measure the checked folders (FTP I/O off
+        the GUI thread), then refresh the total."""
+        measured_any = False
+        try:
+            conn = self._conn_for(self.active_device_id) \
+                if self.active_device_id else None
+            if conn is not None:
+                for rel in rels:
+                    try:
+                        if self._folder_size(conn, rel) is not None:
+                            measured_any = True
+                    except Exception as exc:
+                        debug_log(f"统计勾选文件夹大小失败: {exc!r}")
+        finally:
+            self._checked_size_measuring = False
+            # Only refresh when a measurement actually landed. When
+            # every measurement failed (device offline / conn down),
+            # _folder_size caches the None, so re-posting would start
+            # another worker for the same unmeasured folders — an
+            # infinite thread-spawning loop that pins a CPU (caught
+            # by the v7 smoke suite: 397s / 364s CPU). The label stays
+            # "正在统计…" until the next user action re-triggers it.
+            if measured_any:
+                self.dispatcher.post(self._update_checked_size)
 
     def _update_remote_row(self, key: str):
         """Update one remote row in place (no whole-table rebuild)."""
@@ -2327,6 +2785,7 @@ class TkApp:
         tags = ("checked",) if self.file_checked.get(key) else \
             ("even" if index % 2 == 0 else "odd",)
         self.file_tree.item(key, tags=tags)
+        self._update_checked_size()  # v8 S3
 
     def _sort_remote_files(self, column: str):
         keys = self._remote_sort_keys()
@@ -2429,6 +2888,8 @@ class TkApp:
         menu.add_separator()
         menu.add_command(label="批量重命名选中…", command=self._batch_rename_remote)
         menu.add_command(label="移动选中到文件夹…", command=self._move_remote_selected)
+        # v8 M3: clean up empty remote folders (leaf-only, confirmed).
+        menu.add_command(label="清理空文件夹…", command=self._clean_empty_folders)
         # v7 B-M2: download the checked items to a chosen folder
         # (remembered as the default download folder afterwards).
         menu.add_command(label="下载到文件夹…",
@@ -2448,34 +2909,108 @@ class TkApp:
         if not files:
             messagebox.showwarning("没有选择文件", "请先勾选要取回的文件。")
             return
+        device = next((d for d in self.devices if d.id == self.active_device_id), None)
+        # v8 S2: start the picker at this device's own folder when
+        # it has one.
+        initial = self._download_dir_for(device) if device else self._last_download_dir
         chosen = filedialog.askdirectory(
             title="选择下载目标文件夹",
-            initialdir=self._last_download_dir, parent=self.root)
+            initialdir=initial, parent=self.root)
         if not chosen:
             return
-        self._remember_download_dir(chosen)
+        self._remember_download_dir(chosen, device)
         self.download_selected(download_dir=chosen)
 
-    def _remember_download_dir(self, path: str):
-        """v7 B-M2: remember the last download folder."""
+    def _remember_download_dir(self, path: str, device: Optional[Device] = None):
+        """v7 B-M2: remember the last download folder. v8 S2: also
+        remember it on the device itself when one is given (its own
+        last_download_dir wins over the global one next time)."""
         self._last_download_dir = str(path)
         self.config_manager.settings["last_download_dir"] = str(path)
+        # v8 U-P1-4: the attribute is the source of truth for save().
+        if hasattr(self.config_manager, "last_download_dir"):
+            try:
+                self.config_manager.last_download_dir = str(path)
+            except Exception:
+                pass
+        if device is not None:
+            # v8 S2: Device.last_download_dir is a v8 core field;
+            # setattr works even before the core lands it, and
+            # ConfigManager.save() persists it once the core adds it.
+            try:
+                setattr(device, "last_download_dir", str(path))
+            except Exception:
+                pass
         self._save_config_debounced()
+
+    def _download_dir_for(self, device: Optional[Device],
+                          download_dir: Optional[str] = None) -> str:
+        """v8 S2: explicit choice > this device's own remembered
+        folder > the global last folder > LOCAL_ROOT."""
+        if download_dir:
+            return str(download_dir)
+        if device is not None:
+            own = getattr(device, "last_download_dir", "") or ""
+            if own:
+                return str(own)
+        return str(self._last_download_dir or LOCAL_ROOT)
 
     def _enqueue_downloads(self, files, device, download_dir: str) -> int:
         """v7 B-M2: enqueue_downloads(..., download_dir="") is the v7
         core contract ("" = default LOCAL_ROOT). Older cores take only
         (files, device); fall back to that and say so when the user
-        explicitly chose another folder."""
+        explicitly chose another folder.
+        v8 U-P1-1: the engine raises ValueError when the disk cannot
+        fit the batch — catch it here and show it (the old code only
+        caught TypeError, so the error escaped the button callback
+        with no feedback at all). Returns 0 on failure; callers must
+        not mkdir / notify on 0."""
         try:
             return int(self.engine.enqueue_downloads(
                 files, device, download_dir=download_dir) or 0)
+        except ValueError as exc:
+            # v8 U-P1-1: "本地空间不足，还缺 X（需要 Y，可用 Z）".
+            messagebox.showerror("磁盘空间不足", str(exc), parent=self.root)
+            return 0
         except TypeError:
             total = int(self.engine.enqueue_downloads(files, device) or 0)
             if download_dir and Path(download_dir) != Path(LOCAL_ROOT):
                 self._notify("当前核心版本不支持下载到指定目录，"
                              "文件将下载到默认目录 ~/windows_ftp")
             return total
+
+    def _pending_download_bytes(self, target: str) -> int:
+        """v8 U-P1-1: bytes already promised to the same target
+        folder by downloads that are waiting / transferring /
+        retrying — the up-front check must count them, or two
+        batches that each fit alone sail past the disk check
+        together. Paused tasks are not counted here (the core's
+        own M10 gate counts them at enqueue time; the UI pre-check
+        mirrors the live ones)."""
+        try:
+            target_path = Path(target).resolve()
+        except Exception:
+            target_path = Path(target).absolute()
+        total = 0
+        try:
+            tasks = list((self.engine.tasks or {}).values())
+        except Exception:
+            return 0
+        for task in tasks:
+            if getattr(task, "direction", "") != "download":
+                continue
+            if getattr(task, "status", "") not in ("等待", "传输中", "重试中"):
+                continue
+            try:
+                task_dir = Path(
+                    getattr(task, "download_dir", "") or LOCAL_ROOT).resolve()
+            except Exception:
+                task_dir = Path(
+                    getattr(task, "download_dir", "") or LOCAL_ROOT).absolute()
+            if task_dir == target_path:
+                total += max(0, int(getattr(task, "size", 0) or 0)
+                             - int(getattr(task, "transferred", 0) or 0))
+        return total
 
     def _copy_remote_path(self, key: str):
         f = self._remote_file_for_key(key)
@@ -2515,6 +3050,8 @@ class TkApp:
                 key = self._remote_row_key(f)
                 self.file_checked[key] = value
                 self._update_remote_row(key)
+        self._update_checked_size()  # v8 S3 (rows hidden by a filter
+        # skip _update_remote_row's early return, so refresh here too)
 
     def selected_remote_files(self) -> List[RemoteFile]:
         """Selected files AND folders, with names relative to
@@ -2543,6 +3080,17 @@ class TkApp:
             self.download_selected()
 
     def download_selected(self, download_dir: Optional[str] = None):
+        # v8 U-P1-2: re-entry guard — a double-click on "取回" must
+        # not enqueue the same files twice.
+        if self._download_guard:
+            return
+        self._download_guard = True
+        try:
+            self._download_selected_inner(download_dir)
+        finally:
+            self._download_guard = False
+
+    def _download_selected_inner(self, download_dir: Optional[str] = None):
         if not self.active_device_id:
             messagebox.showwarning("没有当前设备", "请先选择一个在线设备。")
             return
@@ -2553,12 +3101,14 @@ class TkApp:
         device = next((d for d in self.devices if d.id == self.active_device_id), None)
         if not device:
             return
-        # v7 B-M2: download target (default = last chosen folder).
-        target = str(download_dir or self._last_download_dir or LOCAL_ROOT)
-        # v7 B-M10: block up front when the disk cannot fit the
-        # download; folder sizes we have not measured yet are excluded
-        # from the check and reported as such.
-        needed = 0
+        # v7 B-M2 / v8 S2: explicit choice > this device's own
+        # remembered folder > the global last folder > LOCAL_ROOT.
+        target = self._download_dir_for(device, download_dir)
+        # v7 B-M10 / v8 U-P1-1: block up front when the disk cannot
+        # fit the download; folder sizes we have not measured yet are
+        # excluded from the check and reported as such. The check
+        # counts the downloads already promised to this folder too.
+        batch_bytes = 0
         unknown_folders = 0
         conn = self._conn_for(device.id)
         for remote in files:
@@ -2568,11 +3118,12 @@ class TkApp:
                 measured = (self._folder_size(conn, remote.rel_path, fetch=False)
                             if conn is not None else None)
                 if measured is not None:
-                    needed += measured[0]
+                    batch_bytes += measured[0]
                 else:
                     unknown_folders += 1
             else:
-                needed += int(remote.size or 0)
+                batch_bytes += int(remote.size or 0)
+        needed = batch_bytes + self._pending_download_bytes(target)
         if needed > 0:
             ok, free, missing = self._check_free_space(target, needed)
             if not ok:
@@ -2584,10 +3135,15 @@ class TkApp:
                     f"请清理磁盘或换一个下载目录。",
                     parent=self.root)
                 return
+        total = self._enqueue_downloads(files, device, target)
+        if total <= 0:
+            # v8 U-P1-1: the enqueue was refused (e.g. the engine's
+            # own space gate) — _enqueue_downloads already told the
+            # user why; do not mkdir, do not toast "已加入 0 个".
+            return
         for remote in files:
             (Path(target) / remote.name).parent.mkdir(parents=True, exist_ok=True)
-        total = self._enqueue_downloads(files, device, target)
-        self._batch_add(total, needed)
+        self._batch_add(total, batch_bytes)
         note = f"（另有 {unknown_folders} 个文件夹大小未统计）" if unknown_folders else ""
         self._notify(f"已加入 {total} 个下载任务 → {target}{note}")
 
@@ -2596,6 +3152,16 @@ class TkApp:
         """Hand the folder to the engine: it expands it recursively in
         its own worker thread (TransferEngine.enqueue_downloads) and
         reports expansion failures via on_remote_operation."""
+        # v8 U-P1-2: same re-entry guard as download_selected.
+        if self._download_guard:
+            return
+        self._download_guard = True
+        try:
+            self._download_remote_folder_inner(key, download_dir)
+        finally:
+            self._download_guard = False
+
+    def _download_remote_folder_inner(self, key: str, download_dir: Optional[str] = None):
         if not self.active_device_id:
             return
         device = next((d for d in self.devices if d.id == self.active_device_id), None)
@@ -2606,14 +3172,16 @@ class TkApp:
         full = self._remote_full_path_for(f) if f else self._remote_full_path(key)
         rel = self._remote_rel_to_root(full)
         dir_remote = RemoteFile(name=folder_name, rel_path=rel, is_dir=True)
-        target = str(download_dir or self._last_download_dir or LOCAL_ROOT)
+        # v8 S2: explicit choice > this device's own folder > global.
+        target = self._download_dir_for(device, download_dir)
         # v7 B-M10: same up-front disk check as download_selected
         # (cache only — measuring a folder needs FTP I/O).
         conn = self._conn_for(device.id)
         measured = (self._folder_size(conn, rel, fetch=False)
                     if conn is not None else None)
         if measured is not None and measured[0] > 0:
-            ok, free, missing = self._check_free_space(target, measured[0])
+            needed = measured[0] + self._pending_download_bytes(target)
+            ok, free, missing = self._check_free_space(target, needed)
             if not ok:
                 messagebox.showerror(
                     "磁盘空间不足",
@@ -2622,7 +3190,11 @@ class TkApp:
                     f"还缺 {format_size(missing)}。",
                     parent=self.root)
                 return
-        self._enqueue_downloads([dir_remote], device, target)
+        total = self._enqueue_downloads([dir_remote], device, target)
+        if total <= 0:
+            # v8 U-P1-1: refused (engine's space gate already told
+            # the user why) — do not claim the folder is expanding.
+            return
         self._notify(f"正在展开远程文件夹 {folder_name}，文件将陆续加入下载……")
 
     # -- remote batch rename (v6 M4) / move (v6 M5) --------------------------
@@ -2913,6 +3485,12 @@ class TkApp:
 
         def _restore_done(ok: bool, error: str, trash_id: str):
             self._trash_busy = False
+            # v8 U-P2-3: the restore runs in a worker thread — by the
+            # time it lands, the user may have closed the dialog.
+            # Touching a destroyed dialog raises TclError; only reset
+            # the flag and stop.
+            if not dialog.winfo_exists():
+                return
             if error:
                 refused = self._trash_refused_message(error)
                 messagebox.showerror(
@@ -3419,6 +3997,10 @@ class TkApp:
                                  command=lambda: self._resume_local_item(item_id))
         menu.add_command(label="移除", command=lambda: self.remove_specific_local_file(item_id))
         menu.add_command(label="重试失败项", command=lambda: self.retry_specific_local_file(item_id))
+        # v8 M1: retry a failed / paused task on a different device.
+        if item is not None and item.status in ("failed", "paused") and item.task_ids:
+            menu.add_command(label="换一台设备重试…",
+                             command=lambda: self._retarget_item(item_id))
         # v7 B-M7: queue reorder (engine.move_task; running rows cannot
         # move). Disabled when this core build has no move_task yet.
         if item is not None and item.status != "uploading":
@@ -3449,6 +4031,84 @@ class TkApp:
                     self._set_item_conflict_policy(iid, v))
             menu.add_cascade(label="冲突策略（仅此任务）", menu=sub)
         menu.post(event.x_root, event.y_root)
+
+    def _retarget_item(self, item_id: str):
+        """v8 M1: move a failed / paused task to another checked
+        device. The v8 core contract is
+        engine.retarget_task(task_id, new_device_id) -> bool — the
+        original task is marked "已转移" and the new task is
+        persisted in queue.json. When this core build has no
+        retarget_task yet, say so instead of pretending."""
+        item = self._find_local(item_id)
+        if not item or not item.task_ids:
+            return
+        retarget = getattr(self.engine, "retarget_task", None)
+        if not callable(retarget):
+            messagebox.showinfo("换一台设备重试",
+                                "当前核心版本不支持换设备重试，"
+                                "请等待核心更新后再试。",
+                                parent=self.root)
+            return
+        old_device_id = None
+        for tid in item.task_ids:
+            task = (self.engine.tasks or {}).get(tid)
+            if task is not None:
+                old_device_id = getattr(task, "device_id", None)
+                break
+        checked = [d for d in self.devices
+                   if self.device_vars.get(d.id) and self.device_vars[d.id].get()
+                   and d.id != old_device_id]
+        if not checked:
+            messagebox.showwarning("没有可换的设备",
+                                   "请先勾选一台与原设备不同的目标设备。",
+                                   parent=self.root)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("换一台设备重试")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        ttk.Label(dialog, text=f"把“{Path(item.path).name}”换到哪台设备重试？",
+                  wraplength=360).pack(padx=16, pady=(14, 8), anchor=tk.W)
+        chosen = tk.StringVar(value=checked[0].id)
+        for d in checked:
+            ttk.Radiobutton(dialog, text=f"{d.display_name}（{d.host}:{d.port}）",
+                            variable=chosen, value=d.id).pack(
+                anchor=tk.W, padx=16, pady=2)
+        btns = ttk.Frame(dialog)
+        btns.pack(fill=tk.X, padx=16, pady=14)
+
+        def _do_retarget():
+            new_device_id = chosen.get()
+            moved = False
+            for tid in list(item.task_ids):
+                try:
+                    moved = bool(retarget(tid, new_device_id)) or moved
+                except Exception as exc:
+                    debug_log(f"换设备重试失败 {tid}: {exc!r}")
+            dialog.destroy()
+            if moved:
+                # Re-read this item's task ids from the engine (the
+                # core creates a new task id for the new device).
+                # The original task stays in engine.tasks marked
+                # "已转移" — exclude it, or the row would re-attach
+                # to the dead task.
+                item.task_ids = [
+                    t.task_id for t in (self.engine.tasks or {}).values()
+                    if getattr(t, "local_file_id", None) == item.id
+                    and getattr(t, "status", "") != "已转移"]
+                self._refresh_queue_row(item)
+                self._save_config_debounced()
+                new_device = next((d for d in self.devices
+                                   if d.id == new_device_id), None)
+                self._notify(f"已换到 {new_device.display_name if new_device else new_device_id} 重试")
+            else:
+                messagebox.showwarning("换设备重试",
+                                       "换设备重试失败，请稍后再试。",
+                                       parent=self.root)
+
+        ttk.Button(btns, text="确定", command=_do_retarget).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", command=dialog.destroy).pack(
+            side=tk.RIGHT, padx=6)
 
     def _set_item_conflict_policy(self, item_id: str, policy: str):
         """v6 M7: apply a per-task conflict policy override."""
@@ -3730,11 +4390,28 @@ class TkApp:
             self._notify(f"已暂停：{self._queue_display_name(item)}")
             self._update_summary()
             self._save_config_debounced()  # v5 M2: persist the queue
+            self._check_paused_temp_expiry(item)  # v8 S1
 
     def _resume_local_item(self, item_id: str):
         item = self._find_local(item_id)
         if not item:
             return
+        # v8 S1: the phone-side temp is about to expire — resuming
+        # may restart from zero; ask first instead of silently
+        # re-uploading the whole file.
+        if getattr(item, "temp_expiring", False):
+            remaining = getattr(item, "temp_remaining_seconds", 0.0) or 0.0
+            hours = max(0.0, remaining) / 3600.0
+            when = f"约 {hours:.1f} 小时后" if hours < 48 else \
+                f"约 {hours / 24:.1f} 天后"
+            if not messagebox.askyesno(
+                    "断点将失效",
+                    f"“{self._queue_display_name(item)}”在手机上的临时文件"
+                    f"{when}过期，继续后可能从头重新上传。\n\n"
+                    f"还要继续吗？",
+                    parent=self.root):
+                return
+            setattr(item, "temp_expiring", False)
         resumed_any = False
         for tid in list(item.task_ids):
             try:
@@ -3761,6 +4438,60 @@ class TkApp:
             if aborting:
                 self._notify("任务正在暂停，稍等片刻再点“继续”。")
 
+    def _check_paused_temp_expiry(self, item: LocalFileItem):
+        """v8 S1: a paused task whose phone-side temp file is about
+        to expire (under 1 day left) gets "断点将失效" on its row.
+        The check needs FTP I/O, so it runs in a worker thread; the
+        row is only marked when a real mtime comes back (None =
+        unknown, never a false alarm)."""
+        if item.status != "paused" or not item.task_ids:
+            return
+        if getattr(item, "temp_expiring", False):
+            return  # already flagged
+        tasks = self.engine.tasks or {}
+
+        def _run():
+            try:
+                for tid in list(item.task_ids):
+                    task = tasks.get(tid)
+                    if task is None or int(getattr(task, "transferred", 0) or 0) <= 0:
+                        continue
+                    conn = self._conn_for(task.device_id)
+                    if conn is None:
+                        continue
+                    rel = getattr(task, "remote_rel_path", "") or ""
+                    parent = "/".join(rel.split("/")[:-1])
+                    temp_name = FTPConnection.temp_name_for(
+                        task.device_id, rel, Path(task.local_path), task.task_id)
+                    mtime = conn.remote_mtime(
+                        f"{parent}/{temp_name}" if parent else temp_name)
+                    if mtime is None:
+                        continue
+                    remaining = (float(mtime) + self._temp_expiry_seconds()
+                                 - time.time())
+                    if remaining < 24 * 3600:
+                        self.dispatcher.post(
+                            lambda it=item, r=remaining:
+                            self._mark_temp_expiring(it, r))
+                        return
+            except Exception as exc:
+                debug_log(f"检查断点过期失败: {exc!r}")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _mark_temp_expiring(self, item: LocalFileItem, remaining_seconds: float):
+        """v8 S1 (UI thread): flag the row; the remaining time is
+        shown when the user tries to resume."""
+        if item.status != "paused":
+            return
+        setattr(item, "temp_expiring", True)
+        setattr(item, "temp_remaining_seconds", float(remaining_seconds))
+        self._refresh_queue_row(item)
+
+    def _temp_expiry_seconds(self) -> int:
+        """Temp-file lifetime in seconds (v6 M1 setting)."""
+        return self._temp_max_age_days() * 86400
+
     def _sync_paused_rows(self):
         """Reflect engine pause state in queue rows (pause_all path)."""
         tasks = self.engine.tasks or {}
@@ -3771,6 +4502,7 @@ class TkApp:
             if paused and item.status in ("pending", "uploading"):
                 item.status = "paused"
                 self._refresh_queue_row(item)
+                self._check_paused_temp_expiry(item)  # v8 S1
 
     def _pause_all_tasks(self):
         try:
@@ -3848,11 +4580,32 @@ class TkApp:
 
     # -- transfer callbacks (run on Tk main thread via dispatcher) --------------
     def upload_from_queue(self):
+        # v8 U-P1-2: re-entry guard — a double-click on "发送" must
+        # not enqueue the same items twice (same root cause as the
+        # Qt double-click duplicate in the v8 UI audit).
+        if self._upload_guard:
+            return
+        self._upload_guard = True
+        try:
+            self._upload_from_queue_inner()
+        finally:
+            self._upload_guard = False
+
+    def _upload_from_queue_inner(self):
         devices = self.selected_devices()
         if not devices:
             messagebox.showwarning("没有选择设备", "请先勾选至少一个目标设备。")
             return
         items = self.selected_local_items()
+        # v8 M10: rows imported from a manifest whose local file is
+        # missing are status "attention" — never send them (and never
+        # let a vanished local file slip through as a bare path).
+        skipped = [i for i in items
+                   if i.status == "attention" or not Path(i.path).is_file()]
+        if skipped:
+            items = [i for i in items if i not in skipped]
+            self._notify(f"已跳过 {len(skipped)} 个待注意项（本地文件不存在），"
+                         f"其余 {len(items)} 个照常发送")
         if not items:
             messagebox.showwarning("没有选择文件", "请勾选待发送队列中的文件。")
             return
@@ -3953,6 +4706,7 @@ class TkApp:
                     item.device_results[task.device_id] = "已暂停"
                     item.status = "paused"
                     self._refresh_queue_row(item)
+                    self._check_paused_temp_expiry(item)  # v8 S1
             self.status_var.set(
                 f"已暂停：{task.device_name} · {Path(task.local_path).name}")
             self._update_summary()
@@ -4045,7 +4799,10 @@ class TkApp:
         if failed:
             text += f"，{failed} 个失败"
         self._notify(text)
-        if self._completion_bell:
+        # v8 S5: completion sound (settings["completion_sound"],
+        # default False). _completion_bell is the legacy alias kept
+        # for configs written by older versions.
+        if self._completion_sound:
             try:
                 self.root.bell()
             except tk.TclError:
@@ -4096,6 +4853,55 @@ class TkApp:
         ttk.Label(frame, text="端口").pack(anchor=tk.W)
         port_var = tk.StringVar(value=str(device.port if device else 2121))
         ttk.Entry(frame, textvariable=port_var).pack(fill=tk.X, pady=(0, 10))
+        # v8 M6: the configured IP changed since the device was last
+        # seen online — offer one click to switch back to the last
+        # online IP.
+        last_ip = (getattr(device, "last_seen_ip", "") or "") if device else ""
+        if device and last_ip and last_ip != device.host:
+            ttk.Label(frame, text=f"上次在线 IP 是 {last_ip}，与当前配置不同。",
+                      style="CardTitle.TLabel", wraplength=440,
+                      justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 4))
+
+            def _use_last_ip():
+                parts = last_ip.rsplit(".", 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    prefix_combo.set(parts[0] + ".")
+                    suffix_var.set(parts[1])
+
+            ttk.Button(frame, text="用上次在线 IP 更新",
+                       command=_use_last_ip).pack(anchor=tk.W, pady=(0, 10))
+        # v8 M7: probe the ports for the IP as typed — try 2121
+        # then 21, use the one that answers "220".
+        probe_status_var = tk.StringVar(value="")
+        ttk.Label(frame, textvariable=probe_status_var,
+                  style="CardTitle.TLabel", wraplength=440,
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 4))
+
+        def _probe_ports():
+            host = prefix_combo.get().strip() + suffix_var.get().strip()
+            if not host or not suffix_var.get().strip().isdigit():
+                probe_status_var.set("请先填好 IP 前缀和最后一段。")
+                return
+            probe_status_var.set("正在探测端口 2121、21……")
+
+            def _probe_ports_done(results):
+                ok = [port for port, (good, _msg) in results if good]
+                if ok:
+                    port_var.set(str(ok[0]))
+                    probe_status_var.set(f"端口 {ok[0]} 通（220），已填入。")
+                else:
+                    detail = "；".join(
+                        f"{port}: {msg}" for port, (_good, msg) in results)
+                    probe_status_var.set(f"两个端口都不通：{detail}")
+
+            def _run():
+                results = self._probe_ftp_ports(host)
+                self.dispatcher.post(lambda rs=results: _probe_ports_done(rs))
+
+            threading.Thread(target=_run, daemon=True).start()
+
+        ttk.Button(frame, text="探测端口", command=_probe_ports).pack(
+            anchor=tk.W, pady=(0, 10))
         # v5 M1: FTP account login. Username/password are optional —
         # empty means anonymous (the old behaviour). The password is
         # masked and is never written to any log.
@@ -4342,6 +5148,308 @@ class TkApp:
                         + "\n".join(f"· {name}" for name in need_password))
         messagebox.showinfo("导入设备", summary, parent=self.root)
 
+    # -- queue manifest export / import (v8 M10) ---------------------------
+    # Same JSON format as Qt: {"version": 1, "kind": "winftpx-queue",
+    # "exported_at": ..., "tasks": [{"direction": "upload",
+    # "local_path", "remote_rel_path", "remote_dir", "device_host",
+    # "device_port", "conflict_policy"}]}. No passwords anywhere.
+    def _export_queue_manifest(self):
+        """Export the pending queue (one entry per item x device)."""
+        tasks = self.engine.tasks or {}
+        entries: List[dict] = []
+        skipped = 0
+        seen_keys = set()
+        for item in self.local_files:
+            if item.status not in ("pending", "failed", "paused"):
+                skipped += 1
+                continue
+            if not Path(item.path).is_file():
+                skipped += 1
+                continue
+            device_ids = []
+            for tid in item.task_ids:
+                task = tasks.get(tid)
+                if task is not None and getattr(task, "device_id", ""):
+                    device_ids.append(task.device_id)
+            if not device_ids:
+                # Never sent yet — no device to record.
+                skipped += 1
+                continue
+            for device_id in sorted(set(device_ids)):
+                device = next((d for d in self.devices if d.id == device_id), None)
+                if device is None:
+                    skipped += 1
+                    continue
+                key = (normalise_path_key(item.path), device.host, device.port)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                rel = (getattr(item, "remote_rel_path", "") or Path(item.path).name)
+                remote_dir = "/".join(rel.split("/")[:-1])
+                entries.append({
+                    "direction": "upload",
+                    "local_path": item.path,
+                    "remote_rel_path": rel,
+                    "remote_dir": remote_dir,
+                    "device_host": device.host,
+                    "device_port": device.port,
+                    "conflict_policy": self._item_conflict_override(item),
+                })
+        # v8 M10 (integration): downloads are engine tasks, not queue
+        # rows — without this loop a manifest exported here silently
+        # drops every pending download, and Qt cannot round-trip them.
+        for task in (self.engine.tasks or {}).values():
+            if getattr(task, "direction", "") != "download":
+                continue
+            if getattr(task, "status", "") not in (
+                    "等待", "传输中", "重试中", "已暂停"):
+                continue
+            device = next((d for d in self.devices
+                           if d.id == task.device_id), None)
+            if device is None:
+                skipped += 1
+                continue
+            key = ("download", normalise_path_key(task.local_path),
+                   device.host, device.port)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            rel = str(task.remote_path or "")
+            if rel.startswith(REMOTE_ROOT):
+                rel = rel[len(REMOTE_ROOT):]
+            entries.append({
+                "direction": "download",
+                "local_path": task.local_path,
+                "remote_rel_path": rel,
+                "remote_dir": "/".join(rel.split("/")[:-1]),
+                "device_host": device.host,
+                "device_port": device.port,
+                "conflict_policy": getattr(
+                    task, "conflict_policy_override", "") or "",
+                "is_dir": bool(getattr(task, "is_dir", False)),
+                "size": int(getattr(task, "size", 0) or 0),
+            })
+        if not entries:
+            messagebox.showinfo("导出清单", "没有可导出的待传任务"
+                                "（只导出待发送/失败/已暂停且有目标设备的任务）。",
+                                parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, defaultextension=".json",
+            filetypes=[("JSON 文件", "*.json")],
+            initialfile=f"queue_manifest_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        if not path:
+            return
+        data = {"version": 1, "kind": "winftpx-queue",
+                "exported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "tasks": entries}
+        try:
+            atomic_write_json(Path(path), data)
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"导出清单失败：{exc}", parent=self.root)
+            return
+        extra = f"\n另有 {skipped} 个任务因无目标设备/本地文件不存在未导出。" if skipped else ""
+        messagebox.showinfo("导出完成",
+                            f"已导出 {len(entries)} 个待传任务到：\n{path}{extra}",
+                            parent=self.root)
+
+    def _import_queue_manifest(self):
+        """Import a queue manifest exported by this app (or Qt)."""
+        path = filedialog.askopenfilename(
+            parent=self.root, title="选择要导入的待传清单",
+            filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as exc:
+            messagebox.showerror("导入失败", f"文件读不出来：{exc}", parent=self.root)
+            return
+        # v8 M10 (integration): accept the canonical format with or
+        # without "kind" — Qt's first v8 export omitted it, and the
+        # two UIs must read each other's files. A *different* kind is
+        # still rejected, as is a wrong version.
+        if (not isinstance(raw, dict)
+                or raw.get("kind") not in (None, "winftpx-queue")
+                or raw.get("version") != 1
+                or not isinstance(raw.get("tasks"), list)):
+            messagebox.showerror("导入失败", "文件格式不对：应为待传清单 JSON，"
+                                 "顶层是 {\"kind\": \"winftpx-queue\", "
+                                 "\"version\": 1, \"tasks\": [...]}。",
+                                 parent=self.root)
+            return
+        entries = raw["tasks"]
+        # Canonical v8 M10 keys first, target_* aliases second (Qt
+        # writes device_host/remote_rel_path; older Qt files only have
+        # target_host/target_dir). The remote path is always the
+        # relative form, with any REMOTE_ROOT prefix stripped.
+        def _rel(entry):
+            rel = str(entry.get("remote_rel_path")
+                      or entry.get("target_dir") or "")
+            if rel.startswith(REMOTE_ROOT):
+                rel = rel[len(REMOTE_ROOT):]
+            return rel
+
+        # First pass: split into importable / missing-file / unmatched-device.
+        to_add: List[tuple] = []  # (entry, device-or-None)
+        missing: List[dict] = []
+        unmatched: List[dict] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            local_path = str(entry.get("local_path") or "")
+            direction = str(entry.get("direction") or "upload")
+            if not local_path:
+                continue
+            # A pending download's destination usually does not exist
+            # yet — that is the point of importing it, not a reason to
+            # flag it (same rule as Qt's import).
+            if direction != "download" and not Path(local_path).is_file():
+                missing.append(entry)
+                continue
+            host = str(entry.get("device_host")
+                       or entry.get("target_host") or "")
+            raw_port = entry.get("device_port")
+            if raw_port is None:
+                raw_port = entry.get("target_port")
+            try:
+                port = int(raw_port or 0)
+            except (TypeError, ValueError):
+                port = 0
+            device = next((d for d in self.devices
+                           if d.host == host and d.port == port), None)
+            if device is None:
+                unmatched.append(entry)
+            else:
+                to_add.append((entry, device))
+        # Unmatched devices: let the user pick one checked device to
+        # take them over (cancel skips those tasks).
+        if unmatched:
+            checked = [d for d in self.devices
+                       if self.device_vars.get(d.id) and self.device_vars[d.id].get()]
+            if checked:
+                picked = self._pick_device_for_entries(
+                    unmatched, checked)
+                if picked is not None:
+                    to_add.extend((entry, picked) for entry in unmatched)
+                    unmatched = []
+            # else: no checked device to hand them to — they stay skipped.
+        added = 0
+        attention = 0
+        uploads = [(e, d) for e, d in to_add
+                   if str(e.get("direction") or "upload") != "download"]
+        downloads = [(e, d) for e, d in to_add
+                     if str(e.get("direction") or "upload") == "download"]
+        rel_map = {}
+        for entry, _device in uploads:
+            rel_map[str(entry.get("local_path"))] = (
+                _rel(entry)
+                or Path(str(entry.get("local_path"))).name)
+        if rel_map:
+            before = len(self.local_files)
+            self.add_files_to_queue([Path(p) for p in rel_map], rel_map=rel_map)
+            added = len(self.local_files) - before
+            # Apply the per-entry conflict policy + check the target
+            # devices (the send step uses the checked devices).
+            for entry, device in uploads:
+                item = next((x for x in self.local_files
+                             if normalise_path_key(x.path)
+                             == normalise_path_key(str(entry.get("local_path")))), None)
+                if item is None:
+                    continue
+                policy = str(entry.get("conflict_policy") or "")
+                if policy:
+                    setattr(item, "conflict_policy_override", policy)
+                    self._refresh_queue_row(item)
+                var = self.device_vars.get(device.id)
+                if var is not None:
+                    var.set(True)
+        # Downloads have no queue row: enqueue them straight into the
+        # engine, rebuilding the download dir from the recorded
+        # destination so the file lands where the export said.
+        for entry, device in downloads:
+            rel = _rel(entry)
+            if not rel:
+                continue
+            local_path = str(entry.get("local_path") or "")
+            if local_path.endswith(rel):
+                base = local_path[:len(local_path) - len(rel)]
+                base = base.rstrip("/\\") or "/"
+            else:
+                base = str(Path(local_path).parent)
+            try:
+                Path(base).mkdir(parents=True, exist_ok=True)
+            except OSError:
+                base = self._download_dir_for(device)
+            try:
+                size = int(entry.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            added += self._enqueue_downloads(
+                [RemoteFile(name=rel.rsplit("/", 1)[-1], rel_path=rel,
+                            is_dir=bool(entry.get("is_dir")), size=size)],
+                device, base)
+        # Missing local files become "attention" rows — never a crash.
+        for entry in missing:
+            local_path = str(entry.get("local_path") or "")
+            if any(normalise_path_key(x.path) == normalise_path_key(local_path)
+                   for x in self.local_files):
+                continue
+            item = LocalFileItem(id=uuid.uuid4().hex, path=local_path,
+                                 size=0, checked=False, status="attention",
+                                 error="待注意：本地文件不存在")
+            item.remote_rel_path = _rel(entry)
+            self.local_files.append(item)
+            if self._queue_matches_filter(item):
+                self._insert_queue_row(item)
+            attention += 1
+        self._update_summary()
+        self._save_config_debounced()
+        summary = (f"导入完成：新增 {added} 个任务，"
+                   f"{attention} 个本地文件不存在（已标“待注意”）。")
+        if unmatched:
+            summary += (f"\n{len(unmatched)} 个任务的目标设备在本机找不到，"
+                        f"且没有已勾选设备可承接，已跳过。")
+        messagebox.showinfo("导入清单", summary, parent=self.root)
+
+    def _pick_device_for_entries(self, entries: List[dict],
+                                 checked: List[Device]) -> Optional[Device]:
+        """v8 M10: ask which checked device should take over the
+        manifest entries whose device is not in this library.
+        Returns the device, or None when the user cancels."""
+        picked: List[Optional[Device]] = [None]
+        dialog = tk.Toplevel(self.root)
+        dialog.title("设备对不上，选一台承接")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        hosts = sorted({f"{e.get('device_host')}:{e.get('device_port')}"
+                        for e in entries})
+        ttk.Label(dialog,
+                  text=f"{len(entries)} 个任务的目标设备不在本机：\n"
+                       + "\n".join(f"· {h}" for h in hosts[:5])
+                       + ("\n……" if len(hosts) > 5 else "")
+                       + "\n选一台已勾选设备承接它们，或取消跳过这些任务。",
+                  wraplength=380, justify=tk.LEFT).pack(
+            padx=16, pady=(14, 8), anchor=tk.W)
+        chosen = tk.StringVar(value=checked[0].id)
+        for d in checked:
+            ttk.Radiobutton(dialog, text=f"{d.display_name}（{d.host}:{d.port}）",
+                            variable=chosen, value=d.id).pack(
+                anchor=tk.W, padx=16, pady=2)
+        btns = ttk.Frame(dialog)
+        btns.pack(fill=tk.X, padx=16, pady=14)
+
+        def _ok():
+            picked[0] = next((d for d in checked if d.id == chosen.get()), None)
+            dialog.destroy()
+
+        ttk.Button(btns, text="确定", command=_ok).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="取消", command=dialog.destroy).pack(
+            side=tk.RIGHT, padx=6)
+        dialog.wait_window()
+        return picked[0]
+
     def _settings_dialog(self):
         if self._settings_win is not None and self._settings_win.winfo_exists():
             self._settings_win.lift()
@@ -4358,92 +5466,119 @@ class TkApp:
                         lambda: self._close_dialog(dialog, "_settings_win"))
         frame = ttk.Frame(dialog, padding=18)
         frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(frame, text="同名文件冲突策略").pack(anchor=tk.W)
+        # v8 S6: settings grouped into tabs. The tab creation order
+        # (传输 → 界面 → 回收站) is load-bearing: the v7 smoke test
+        # addresses the settings entries BY INDEX in depth-first
+        # order (parallel, interval, speed, retry, backoff, flush,
+        # ttl, age, trash age, trash GB, stall) — any other order
+        # breaks it. The stall timeout therefore lives on the last
+        # tab under a "传输看门狗" sub-heading, not on the 传输 tab.
+        notebook = ttk.Notebook(frame)
+        notebook.pack(fill=tk.BOTH, expand=True)
+        tab_transfer = ttk.Frame(notebook, padding=12)
+        tab_ui = ttk.Frame(notebook, padding=12)
+        tab_trash = ttk.Frame(notebook, padding=12)
+        notebook.add(tab_transfer, text="传输")
+        notebook.add(tab_ui, text="界面")
+        notebook.add(tab_trash, text="回收站")
+        ttk.Label(tab_transfer, text="同名文件冲突策略").pack(anchor=tk.W)
         policy_labels = [label for label, _ in CONFLICT_POLICIES]
         current_policy = getattr(
             self.config_manager, "conflict_policy",
             self.config_manager.settings.get("conflict_policy", "rename"))
         current_label = next((label for label, value in CONFLICT_POLICIES
                               if value == current_policy), policy_labels[0])
-        policy_combo = ttk.Combobox(frame, values=policy_labels, state="readonly")
+        policy_combo = ttk.Combobox(tab_transfer, values=policy_labels, state="readonly")
         policy_combo.set(current_label)
         policy_combo.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(frame, text="重命名：在文件名后加 (1)；覆盖：直接替换；跳过：不传这个文件。",
+        ttk.Label(tab_transfer, text="重命名：在文件名后加 (1)；覆盖：直接替换；跳过：不传这个文件。",
                   style="CardTitle.TLabel", wraplength=400, justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 12))
-        ttk.Label(frame, text="最大并行传输 (1–8)").pack(anchor=tk.W)
+        ttk.Label(tab_transfer, text="最大并行传输 (1–8)").pack(anchor=tk.W)
         parallel_var = tk.StringVar(
             value=str(self.config_manager.runtime_settings["max_parallel_transfers"]))
-        ttk.Entry(frame, textvariable=parallel_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="界面刷新间隔毫秒 (60–1000)").pack(anchor=tk.W)
+        ttk.Entry(tab_transfer, textvariable=parallel_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(tab_transfer, text="界面刷新间隔毫秒 (60–1000)").pack(anchor=tk.W)
         interval_var = tk.StringVar(
             value=str(self.config_manager.runtime_settings["progress_ui_interval_ms"]))
-        ttk.Entry(frame, textvariable=interval_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Entry(tab_transfer, textvariable=interval_var).pack(fill=tk.X, pady=(0, 10))
         # v5 M10: global speed limit in KB/s (0 = unlimited). The core
         # attribute is authoritative (ConfigManager.save() writes it).
-        ttk.Label(frame, text="限速（KB/s，0 = 不限速）").pack(anchor=tk.W)
+        ttk.Label(tab_transfer, text="限速（KB/s，0 = 不限速）").pack(anchor=tk.W)
         try:
             _limit = int(self.config_manager.speed_limit_kbps or 0)
         except (TypeError, ValueError):
             _limit = 0
         speed_var = tk.StringVar(value=str(max(0, _limit)))
-        ttk.Entry(frame, textvariable=speed_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Entry(tab_transfer, textvariable=speed_var).pack(fill=tk.X, pady=(0, 10))
         # v5 S7: retry count + backoff. The dialog counts RETRIES
         # (0 = never retry); the core counts TOTAL attempts (1 = never
         # retry), so retries+1 is passed through.
-        ttk.Label(frame, text="失败重试次数 (0–4)").pack(anchor=tk.W)
+        ttk.Label(tab_transfer, text="失败重试次数 (0–4)").pack(anchor=tk.W)
         try:
             _retries = int(self.config_manager.retry_download_attempts) - 1
         except (TypeError, ValueError):
             _retries = 2
         retry_var = tk.StringVar(value=str(max(0, min(4, _retries))))
-        ttk.Entry(frame, textvariable=retry_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="重试退避起步（毫秒，100–10000）").pack(anchor=tk.W)
+        ttk.Entry(tab_transfer, textvariable=retry_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(tab_transfer, text="重试退避起步（毫秒，100–10000）").pack(anchor=tk.W)
         try:
             _backoff = int(self.config_manager.retry_base_seconds * 1000)
         except (TypeError, ValueError):
             _backoff = 500
         backoff_var = tk.StringVar(value=str(max(100, min(10000, _backoff))))
-        ttk.Entry(frame, textvariable=backoff_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Entry(tab_transfer, textvariable=backoff_var).pack(fill=tk.X, pady=(0, 10))
         # v6 D-13: settings parity with Qt.
-        ttk.Label(frame, text="历史记录写入间隔（秒，0 = 每次写盘）").pack(anchor=tk.W)
+        ttk.Label(tab_ui, text="历史记录写入间隔（秒，0 = 每次写盘）").pack(anchor=tk.W)
         try:
             _flush = int(self.config_manager.settings.get("history_flush_seconds", 0))
         except (TypeError, ValueError):
             _flush = 0
         flush_var = tk.StringVar(value=str(max(0, min(3600, _flush))))
-        ttk.Entry(frame, textvariable=flush_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="连接空闲回收时间（秒，0 = 不回收）").pack(anchor=tk.W)
+        ttk.Entry(tab_ui, textvariable=flush_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(tab_ui, text="连接空闲回收时间（秒，0 = 不回收）").pack(anchor=tk.W)
         try:
             _ttl = int(self.config_manager.settings.get("connection_idle_ttl_seconds", 0))
         except (TypeError, ValueError):
             _ttl = 0
         ttl_var = tk.StringVar(value=str(max(0, min(3600, _ttl))))
-        ttk.Entry(frame, textvariable=ttl_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="暂停的临时文件超过多少天算过期（1–365 天）").pack(anchor=tk.W)
+        ttk.Entry(tab_ui, textvariable=ttl_var).pack(fill=tk.X, pady=(0, 10))
+        # v8 S5: completion sound (settings["completion_sound"]).
+        # bell_var starts from the new key; the legacy
+        # "completion_bell" value is honoured on load (see __init__).
+        bell_var = tk.BooleanVar(value=self._completion_sound)
+        ttk.Checkbutton(tab_ui, text="传输全部完成时响一声提示音",
+                        variable=bell_var).pack(anchor=tk.W, pady=(4, 0))
+        # v8 S6: the trash tab holds the temp-age / trash-age /
+        # trash-cap / stall fields, in the same order as before.
+        ttk.Label(tab_trash, text="暂停的临时文件超过多少天算过期（1–365 天）").pack(anchor=tk.W)
         try:
             _age = int(self.config_manager.temp_max_age_days)
         except (TypeError, ValueError):
             _age = 7
         age_var = tk.StringVar(value=str(max(1, min(365, _age))))
-        ttk.Entry(frame, textvariable=age_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Entry(tab_trash, textvariable=age_var).pack(fill=tk.X, pady=(0, 10))
         # v7 D-P2-7: trash pruning + stall watchdog settings (ranges
         # match the v7 core contract).
-        ttk.Label(frame, text="回收站备份保留天数（0–365 天，0 = 不过期）").pack(anchor=tk.W)
+        ttk.Label(tab_trash, text="回收站备份保留天数（0–365 天，0 = 不过期）").pack(anchor=tk.W)
         trash_age_var = tk.StringVar(
             value=str(self._trash_max_age_days()))
-        ttk.Entry(frame, textvariable=trash_age_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="回收站总大小上限（GB，0.1–100，超了清最旧的）").pack(anchor=tk.W)
+        ttk.Entry(tab_trash, textvariable=trash_age_var).pack(fill=tk.X, pady=(0, 10))
+        # v8 U-P1-3: 0 = unlimited — the label says so, and the
+        # clamp below keeps 0 as 0 instead of rewriting it to 0.1 GB.
+        ttk.Label(tab_trash, text="回收站总大小上限（GB，0 = 不限，0.1–100，超了清最旧的）").pack(anchor=tk.W)
         trash_gb_var = tk.StringVar(
             value=f"{self._trash_max_total_bytes() / (1024 ** 3):.1f}")
-        ttk.Entry(frame, textvariable=trash_gb_var).pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(frame, text="传输停滞超时（秒，5–300，超时则取消传输）").pack(anchor=tk.W)
+        ttk.Entry(tab_trash, textvariable=trash_gb_var).pack(fill=tk.X, pady=(0, 10))
+        # v8 U-P2-1: stall range 1–600, matching the core contract
+        # (the old 5–300 silently clamped a valid 1–4s or 301–600s
+        # choice back).
+        ttk.Label(tab_trash, text="传输看门狗", style="CardValue.TLabel").pack(
+            anchor=tk.W, pady=(8, 0))
+        ttk.Label(tab_trash, text="传输停滞超时（秒，1–600，超时则取消传输）").pack(anchor=tk.W)
         stall_var = tk.StringVar(
-            value=str(max(5, min(300, self._cfg_int(
+            value=str(max(1, min(600, self._cfg_int(
                 "stall_timeout_seconds", STALL_TIMEOUT_SECONDS_DEFAULT)))))
-        ttk.Entry(frame, textvariable=stall_var).pack(fill=tk.X, pady=(0, 10))
-        bell_var = tk.BooleanVar(value=self._completion_bell)
-        ttk.Checkbutton(frame, text="传输全部完成时响一声提示音",
-                        variable=bell_var).pack(anchor=tk.W, pady=(4, 0))
+        ttk.Entry(tab_trash, textvariable=stall_var).pack(fill=tk.X, pady=(0, 10))
 
         def save():
             label = policy_combo.get()
@@ -4511,8 +5646,11 @@ class TkApp:
                 ttl = max(0, min(3600, int(ttl_var.get().strip() or 0)))
                 age = max(1, min(365, int(age_var.get().strip() or 7)))
                 trash_age = max(0, min(365, int(trash_age_var.get().strip() or 30)))
-                trash_gb = max(0.1, min(100.0, float(trash_gb_var.get().strip() or 2)))
-                stall = max(5, min(300, int(stall_var.get().strip() or 30)))
+                # v8 U-P1-3: 0 = unlimited — keep 0 as 0 (the old
+                # max(0.1, ...) silently rewrote "不限" to ~100 MB).
+                trash_gb = max(0.0, min(100.0, float(trash_gb_var.get().strip() or 2)))
+                # v8 U-P2-1: stall range 1–600, matching the core.
+                stall = max(1, min(600, int(stall_var.get().strip() or 30)))
             except ValueError:
                 messagebox.showwarning("输入错误", "历史间隔、连接回收时间、过期天数、"
                                        "回收站上限和停滞超时必须是数字。",
@@ -4533,9 +5671,23 @@ class TkApp:
                     self.engine.stall_timeout_seconds = stall
                 except Exception:
                     pass
+            # v8 S5: write the new key and keep the legacy alias in
+            # sync (old configs and the Qt side still read it).
+            self.config_manager.settings["completion_sound"] = bool(bell_var.get())
             self.config_manager.settings["completion_bell"] = bool(bell_var.get())
+            self._completion_sound = bool(bell_var.get())
             self._completion_bell = bool(bell_var.get())
-            self._save_config_now()
+            # v8 U-P2-2: _save_config_now() returns False when the
+            # config guard refuses the write — say so plainly and
+            # do NOT close the dialog or toast "已保存".
+            if not self._save_config_now():
+                messagebox.showwarning(
+                    "设置保存失败",
+                    "设置已在界面上生效，但写入配置文件失败"
+                    f"（{self._last_save_error or '原因未知'}）。"
+                    "请检查配置文件是否被其他程序占用或设为只读。",
+                    parent=dialog)
+                return
             self._close_dialog(dialog, "_settings_win")
             self._notify(f"设置已保存：冲突策略为{label}，限速 "
                          f"{'不限' if kbps == 0 else str(kbps) + ' KB/s'}")

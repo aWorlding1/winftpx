@@ -91,6 +91,42 @@ def _probe_host(host: str, ports, timeout: float,
     return None
 
 
+def probe_ftp_port(host: str, port: int, timeout: float = 2.0) -> tuple:
+    """v8 M7: probe ONE host:port for an FTP service (manual device
+    add). Returns ``(True, banner)`` on a "220" greeting, else
+    ``(False, reason)`` — reason is a short Chinese string the UI can
+    show as-is ("端口未开放" / "连接超时" / "无响应" / "不是 FTP 服务…").
+    The socket is always closed. Unlike _probe_host (which tries
+    several ports for a scan), this checks exactly the port given, so
+    the UI can tell the user which port answered."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.connect((host, int(port)))
+        except ConnectionRefusedError:
+            return (False, "端口未开放")
+        except socket.timeout:
+            return (False, "连接超时")
+        except (OSError, ValueError) as exc:
+            return (False, f"无法连接（{exc}）")
+        try:
+            raw = sock.recv(1024)
+        except (socket.timeout, OSError):
+            return (False, "无响应")
+        if not raw:
+            return (False, "无响应")
+        banner = raw.decode("utf-8", errors="replace").strip()
+        if banner.startswith("220"):
+            return (True, banner)
+        return (False, f"不是 FTP 服务（{banner[:40]}）")
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 def scan_lan_ftp(prefix: str = DEFAULT_PREFIX, ports=(2121, 21),
                  timeout: float = 0.5, max_workers: int = 64,
                  on_found=None, stop_event: "threading.Event | None" = None,

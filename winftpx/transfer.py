@@ -44,6 +44,7 @@ Design:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -70,10 +71,10 @@ from .models import (
     TransferTask,
 )
 from .utils import (
-    TEMP_SUFFIX, check_free_space, classify_error, compact_error,
-    format_size, full_error_text, is_transient_transfer_error,
-    normalise_remote_rel_path, parse_remote_time, sanitise_filename,
-    sanitise_rel_path,
+    TEMP_SUFFIX, check_free_space, classify_error, compare_mtime,
+    compact_error, format_size, full_error_text,
+    is_transient_transfer_error, normalise_remote_rel_path,
+    parse_remote_time, sanitise_filename, sanitise_rel_path,
 )
 
 
@@ -96,10 +97,26 @@ class _ConcurrencyLimiter:
             self._cond.notify_all()
 
     @contextmanager
-    def acquire(self):
+    def acquire(self, cancelled=None):
+        """v8 P1-1: ``cancelled`` is an optional callable; while
+        waiting for a slot it is polled every 50 ms, and a True result
+        raises TransferCancelled instead of letting the task run to
+        completion after its cancel. (The old Condition.wait() never
+        returned early, so a task cancelled while queued behind a slow
+        transfer still uploaded in full — and shutdown() could not
+        stop a task that had just won the permit either.)
+        """
         with self._cond:
             while self._active >= self._limit:
-                self._cond.wait()
+                if cancelled is not None:
+                    try:
+                        if cancelled():
+                            raise TransferCancelled("用户取消")
+                    except TransferCancelled:
+                        raise
+                    except Exception:
+                        pass  # a broken predicate must not wedge the queue
+                self._cond.wait(timeout=0.05)
             self._active += 1
         try:
             yield
@@ -336,11 +353,35 @@ class TransferEngine:
             item.status = "uploading"
             item.error = ""
             item.transferred = 0
-            item.task_ids.clear()
-            item.device_results.clear()
+            # v8 A-U2 (integration): do NOT clear task_ids before the
+            # dedup below. Clearing drops the row's link to a live
+            # task on another device that this call does not touch
+            # (e.g. re-sending to device B orphans device A's live
+            # task). Keep only ids that still point at a live task;
+            # stale (completed/failed/...) ids are dropped, and the
+            # dedup branch below re-adds the live duplicate instead
+            # of creating a second task.
+            with self._lock:
+                live = {tid: self.tasks.get(tid) for tid in item.task_ids}
+            kept = [tid for tid, t in live.items()
+                    if t is not None and t.status in (
+                        "等待", "传输中", "重试中", "已暂停")]
+            item.task_ids = kept
+            item.device_results = {
+                t.device_id: t.status
+                for t in (live[tid] for tid in kept)
+                if t is not None}
             item.checked = False
-            rel = normalise_remote_rel_path(
-                item.remote_rel_path or Path(item.path).name, REMOTE_ROOT)
+            rel = None
+            try:
+                rel = normalise_remote_rel_path(
+                    item.remote_rel_path or Path(item.path).name, REMOTE_ROOT)
+            except ValueError as exc:
+                # v8 P3-4(a): a ".." in the queued path is refused by
+                # normalise now — fall back to the bare filename
+                # instead of dropping the upload or misplacing it.
+                debug_log(f"上传路径含 '..'，改用文件名: {exc!r}")
+                rel = None
             if not rel:
                 rel = Path(item.path).name
             try:
@@ -380,7 +421,8 @@ class TransferEngine:
                                     and other.remote_path == task.remote_path
                                     and other.status in ("等待", "传输中",
                                                          "重试中", "已暂停")):
-                                item.task_ids.append(other.task_id)
+                                if other.task_id not in item.task_ids:
+                                    item.task_ids.append(other.task_id)
                                 item.device_results[device.id] = "上传中"
                                 other.local_file_id = item.id
                                 break
@@ -413,12 +455,25 @@ class TransferEngine:
         """
         from .config import LOCAL_ROOT
         base = Path(download_dir) if download_dir else LOCAL_ROOT
+        # v8 P3-1: a relative download_dir is relative to LOCAL_ROOT
+        # (the download root), not to the process cwd — the UI only
+        # ever passes absolute paths, so this only affects hand-made
+        # or restored values, and it makes the pending-bytes
+        # comparison below meaningful.
+        if not base.is_absolute():
+            base = Path(LOCAL_ROOT) / base
         total = 0
         dirs = []
         pending_tasks = []
         for remote in remote_files:
-            rel = normalise_remote_rel_path(remote.rel_path or remote.name,
-                                            REMOTE_ROOT)
+            try:
+                rel = normalise_remote_rel_path(remote.rel_path or remote.name,
+                                                REMOTE_ROOT)
+            except ValueError as exc:
+                # v8 P3-4(a): a ".." in a server-supplied name is
+                # refused by normalise now — skip that file.
+                debug_log(f"下载跳过含 '..' 的远程路径: {exc!r}")
+                continue
             if not rel:
                 debug_log(f"下载跳过无效远程路径: {remote.rel_path or remote.name!r}")
                 continue
@@ -435,12 +490,16 @@ class TransferEngine:
                 download_dir=str(download_dir or ""))
             pending_tasks.append(task)
         if pending_tasks:
-            target = str(base)
+            # v8 P3-1: pending bytes include PAUSED downloads (they
+            # still need their bytes on resume), and directories are
+            # compared by resolved path, not by string — "relsub" and
+            # "/tmp/x/relsub" for the same folder must match.
+            target_key = self._dir_key(str(base))
             pending_bytes = sum(
                 t.size for t in self.tasks.values()
                 if t.direction == "download"
-                and t.status in ("等待", "传输中", "重试中")
-                and str(Path(t.download_dir or LOCAL_ROOT)) == target)
+                and t.status in ("等待", "传输中", "重试中", "已暂停")
+                and self._dir_key(t.download_dir) == target_key)
             needed = pending_bytes + sum(t.size for t in pending_tasks)
             ok, free, missing = check_free_space(base, needed)
             if not ok:
@@ -466,6 +525,10 @@ class TransferEngine:
         same as a direct download."""
         from .config import LOCAL_ROOT
         base = Path(download_dir) if download_dir else LOCAL_ROOT
+        # v8 P3-1: same relative-to-LOCAL_ROOT rule as
+        # enqueue_downloads.
+        if not base.is_absolute():
+            base = Path(LOCAL_ROOT) / base
         try:
             conn = self.connections.get(device.id)
             rel = rel or normalise_remote_rel_path(
@@ -476,8 +539,14 @@ class TransferEngine:
             self._ui_post(lambda: self._report_expand_failure(device, remote, exc))
             return
         for entry in files:
-            entry_rel = sanitise_rel_path(
-                normalise_remote_rel_path(entry.rel_path, REMOTE_ROOT))
+            try:
+                entry_rel = sanitise_rel_path(
+                    normalise_remote_rel_path(entry.rel_path, REMOTE_ROOT))
+            except ValueError as exc:
+                # v8 P3-4(a): a ".." in a server-supplied name is
+                # refused by normalise now — skip that entry.
+                debug_log(f"展开跳过含 '..' 的远程路径: {exc!r}")
+                continue
             if not entry_rel:
                 continue
             task = TransferTask(
@@ -489,6 +558,30 @@ class TransferEngine:
                 download_dir=str(download_dir or ""))
             self.enqueue(task)
         debug_log(f"展开远程文件夹 {remote.name}: {len(files)} 个文件已入队")
+
+    @staticmethod
+    def _dir_key(path_str: str) -> str:
+        """v8 P3-1: canonical key for a download directory, for the
+        pending-bytes comparison in enqueue_downloads. A relative path
+        is relative to LOCAL_ROOT (the download root), not to the
+        process cwd — a batch enqueued with download_dir="relsub" and
+        a later batch for the same folder spelled absolute must count
+        as the same directory. resolve() falls back to absolute()
+        when the path cannot be resolved."""
+        from .config import LOCAL_ROOT
+        try:
+            p = Path(str(path_str or ""))
+            if not p.is_absolute():
+                p = Path(LOCAL_ROOT) / p
+            return str(p.resolve())
+        except Exception:
+            try:
+                p = Path(str(path_str or ""))
+                if not p.is_absolute():
+                    p = Path(LOCAL_ROOT) / p
+                return str(p.absolute())
+            except Exception:
+                return str(path_str or "")
 
     def _report_expand_failure(self, device, remote, exc) -> None:
         # UI hook point: surfaced through on_remote_operation so the
@@ -862,7 +955,8 @@ class TransferEngine:
             return False
         with self._lock:
             task = self.tasks.get(task_id)
-            if task is None or task.status in ("完成", "已取消", "待确认"):
+            if task is None or task.status in ("完成", "已取消", "待确认",
+                                              "已转移"):
                 return False
             task.conflict_policy_override = policy
             return True
@@ -911,14 +1005,25 @@ class TransferEngine:
             # what save_queue_to_disk writes), so the move survives a
             # restart: the device's waiting tasks are re-emitted in
             # queue order at the position of the first one.
+            # v8 P1-2: only tasks ACTUALLY in the queue snapshot are
+            # skipped here — a dequeued-but-not-started task (waiting
+            # for a limiter slot, status still "等待") is not in
+            # ``items`` and must be kept in place, not dropped. The
+            # old code skipped every "waiting" task of the device, so
+            # one move silently deleted such a task from the books
+            # (pause/dedup/restart all lost it).
             rebuilt: Dict[str, TransferTask] = {}
             inserted = False
+            queued_ids = {t.task_id for t in items}
             for tid, t in self.tasks.items():
                 if t.device_id == task.device_id and t.status == "等待":
-                    if not inserted:
-                        for wt in items:
-                            rebuilt[wt.task_id] = wt
-                        inserted = True
+                    if t.task_id in queued_ids:
+                        if not inserted:
+                            for wt in items:
+                                rebuilt[wt.task_id] = wt
+                            inserted = True
+                        continue
+                    rebuilt[tid] = t
                     continue
                 rebuilt[tid] = t
             if not inserted:
@@ -927,6 +1032,122 @@ class TransferEngine:
             self.tasks = rebuilt
         self.save_queue_to_disk()
         return True
+
+    def retarget_task(self, task_id: str, new_device_id: str) -> bool:
+        """v8 M1: move a FAILED or PAUSED task to another device.
+
+        The original task is marked "已转移" (a terminal marker, like
+        "失败" — visible in this session, not persisted to queue.json;
+        save_queue_to_disk only stores tasks that still have work to
+        do) and a fresh task for the new device is enqueued (new id,
+        "等待", resume offset 0 — the old device's temp is useless on
+        the new device: the upload temp key and the download temp key
+        both include the device id). The new task keeps direction,
+        paths, size, conflict-policy override and download dir; the
+        remote mtime is NOT carried over (it described the old
+        device's file — the new attempt captures it fresh). Returns
+        True when the new task was enqueued; False when the task is
+        not failed/paused, the new device does not exist or is the
+        same device, or an identical live task already exists there
+        (in which case the "已转移" marker is rolled back so the
+        original stays retryable). The new task is a normal queue
+        entry — the UI finds it by (device_id, direction, local_path,
+        remote_path, status "等待") — and its order is persisted by
+        save_queue_to_disk like any enqueue.
+        """
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if task is None or task.status not in ("失败", "已暂停"):
+                return False
+            if not new_device_id or new_device_id == task.device_id:
+                return False
+            new_conn = self.connections.get(new_device_id)
+            if new_conn is None:
+                return False
+            new_task = TransferTask(
+                task_id=uuid.uuid4().hex, direction=task.direction,
+                device_id=new_device_id,
+                device_name=new_conn.device.display_name,
+                local_path=task.local_path, remote_path=task.remote_path,
+                size=task.size, local_file_id=task.local_file_id,
+                is_dir=task.is_dir, local_mtime=task.local_mtime,
+                conflict_policy_override=task.conflict_policy_override,
+                download_dir=task.download_dir)
+            task.status = "已转移"
+            task.error = ""
+        if not self.enqueue(new_task):
+            with self._lock:
+                if task.status == "已转移":
+                    task.status = "失败"
+            return False
+        self.save_queue_to_disk()
+        return True
+
+    def verify_task(self, task_id: str) -> bool:
+        """v8 S8: post-transfer spot check — re-download the remote
+        file to a temp file and compare sha256 with the local file.
+        Off by default; the UI calls it only when the user taps
+        "校验" on a completed task (from a worker thread — this runs
+        synchronously and does network I/O). Upload tasks compare the
+        local source against the remote file; download tasks compare
+        the downloaded local file against the remote file. Returns
+        True only when the hashes match. Returns False when the task
+        is not completed, is a directory task, was skipped (nothing
+        was transferred to check), either side is missing, or the
+        hashes differ. A busy connection raises RuntimeError("连接正
+        忙于传输") instead of returning False, so the UI can tell
+        "try again later" apart from "mismatch"."""
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if (task is None or task.status != "完成" or task.is_dir
+                    or task.skipped):
+                return False
+            local_path = Path(task.local_path)
+            remote_path = task.remote_path
+            device_id = task.device_id
+            size = task.size
+        if not local_path.is_file():
+            return False
+        conn = self.connections.get(device_id)
+        if conn is None:
+            return False
+        try:
+            rel = normalise_remote_rel_path(
+                remote_path[len(REMOTE_ROOT):]
+                if remote_path.startswith(REMOTE_ROOT) else remote_path,
+                REMOTE_ROOT)
+        except ValueError:
+            return False
+        if not rel:
+            return False
+        # A unique name that does not exist yet — download() would
+        # rename away from a pre-created file (unique_local_path).
+        tmp = local_path.parent / (".verify-" + uuid.uuid4().hex[:8])
+        try:
+            conn.download(rel, tmp, lambda done, total: None,
+                          remote_size=size)
+            h_local = hashlib.sha256()
+            with local_path.open("rb") as fp:
+                for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                    h_local.update(chunk)
+            h_remote = hashlib.sha256()
+            with tmp.open("rb") as fp:
+                for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                    h_remote.update(chunk)
+            return h_local.digest() == h_remote.digest()
+        except RuntimeError as exc:
+            if "连接正忙于传输" in str(exc):
+                raise
+            debug_log(f"校验任务失败 {task_id}: {exc!r}")
+            return False
+        except Exception as exc:
+            debug_log(f"校验任务失败 {task_id}: {exc!r}")
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # -- stale temp cleanup (v6 M1) -------------------------------------
     def cleanup_temp_for_task(self, task: TransferTask) -> bool:
@@ -1131,7 +1352,19 @@ class TransferEngine:
 
     def list_trash(self) -> list:
         """List trash entries (newest first). Each dict: trash_id,
-        device_id, device_name, created_at, file_count, total_size."""
+        device_id, device_name, created_at, file_count, total_size,
+        manifest_missing (v8 P2-3).
+
+        v8 P2-3: ``total_size`` is the ACTUAL disk bytes of the
+        backed-up files (the manifest "size" is display-only — with
+        SIZE unsupported it is 0, so the size cap used to be blind).
+        Manifest-less directories (unrestorable — there is no
+        manifest.json) are listed too, with the directory mtime as
+        the ``created_at`` fallback and ``manifest_missing`` True; a
+        manifest whose ``created_at`` is missing/0 falls back to the
+        directory mtime the same way. Manifest.json itself is never
+        counted in total_size.
+        """
         root = self._data_dir / "trash"
         out = []
         if not root.exists():
@@ -1139,29 +1372,87 @@ class TransferEngine:
         for entry in sorted(root.iterdir(), reverse=True):
             if not entry.is_dir():
                 continue
+            manifest = None
             manifest_path = entry / "manifest.json"
             try:
                 manifest = json.loads(
                     manifest_path.read_text(encoding="utf-8"))
+                if not isinstance(manifest, dict):
+                    manifest = None
             except Exception:
+                manifest = None
+            try:
+                dir_mtime = entry.stat().st_mtime
+            except OSError:
+                dir_mtime = 0.0
+            if manifest is None:
+                # No usable manifest: unrestorable, but still trash —
+                # list it so prune_trash can remove it (see below).
+                total = 0
+                count = 0
+                try:
+                    children = [p for p in entry.iterdir()
+                                if p.is_file()
+                                and p.name != "manifest.json"]
+                except OSError:
+                    children = []
+                for p in children:
+                    try:
+                        total += p.stat().st_size
+                        count += 1
+                    except OSError:
+                        pass
+                out.append({
+                    "trash_id": entry.name,
+                    "device_id": "",
+                    "device_name": "",
+                    "created_at": dir_mtime,
+                    "file_count": count,
+                    "total_size": total,
+                    "manifest_missing": True,
+                })
                 continue
             files = manifest.get("files") or []
+            total = 0
+            for f in files:
+                name = f.get("local_name", "")
+                if not name:
+                    continue
+                try:
+                    p = entry / name
+                    if p.is_file():
+                        total += p.stat().st_size
+                except OSError:
+                    pass
+            created = manifest.get("created_at") or 0.0
+            if not created:
+                created = dir_mtime
             out.append({
                 "trash_id": entry.name,
                 "device_id": manifest.get("device_id", ""),
                 "device_name": manifest.get("device_name", ""),
-                "created_at": manifest.get("created_at", 0.0),
+                "created_at": created,
                 "file_count": len(files),
-                "total_size": sum(int(f.get("size") or 0) for f in files),
+                "total_size": total,
+                "manifest_missing": False,
             })
         return out
 
-    def restore_trash(self, trash_id: str) -> bool:
+    def restore_trash(self, trash_id: str, cancel_event=None,
+                      stall_event=None) -> bool:
         """Restore every file in a trash entry to its original remote
         path (upload, rename conflict policy — a newer file is never
         overwritten silently). Returns True when at least one file was
         restored; the trash entry is kept so a partial restore can be
-        retried (delete_trash() removes it)."""
+        retried (delete_trash() removes it).
+
+        v8 P3-5: ``cancel_event`` / ``stall_event`` are wired through
+        to conn.upload() (the UI passes the restore worker's events),
+        and the upload is throttled by this device's rate limiter —
+        a big restore can now be cancelled, stalls are retried, and
+        it honours the speed limit. A TransferCancelled for one file
+        stops the whole restore (it is re-raised, not swallowed).
+        """
         trash_dir = self._data_dir / "trash" / trash_id
         try:
             manifest = json.loads(
@@ -1186,9 +1477,14 @@ class TransferEngine:
                 continue
             try:
                 conn.upload(local, lambda done, total: None,
+                            cancel_event=cancel_event,
                             remote_name=rel, conflict_policy="rename",
-                            task_id=f"restore-{trash_id}")
+                            task_id=f"restore-{trash_id}",
+                            rate_limiter=self._limiter_for(device_id),
+                            stall_event=stall_event)
                 restored += 1
+            except TransferCancelled:
+                raise
             except Exception as exc:
                 debug_log(f"恢复回收站文件失败 {rel}: {exc!r}")
         return restored > 0
@@ -1211,7 +1507,13 @@ class TransferEngine:
         oldest entries first until it fits. Returns how many backup
         entries were deleted. Called at startup / when the trash is
         opened; the UI passes the configured values (config keys
-        ``trash_max_age_days`` / ``trash_max_total_bytes``)."""
+        ``trash_max_age_days`` / ``trash_max_total_bytes``).
+
+        v8 P2-3: totals are real disk bytes (list_trash), and
+        manifest-less entries are deleted as soon as age pruning is
+        enabled at all — they are unrestorable, so keeping them 30
+        days serves nothing.
+        """
         try:
             max_age_days = int(max_age_days)
         except (TypeError, ValueError):
@@ -1236,6 +1538,18 @@ class TransferEngine:
         remaining = []
         for entry in oldest_first:
             created = entry.get("created_at") or 0.0
+            # v8 P2-3: a manifest-less entry is unrestorable (no
+            # manifest.json, restore_trash cannot use it), so when
+            # age pruning is enabled at all it goes immediately —
+            # keeping it 30 days serves nothing, and its directory
+            # mtime (the creation time of a crashed backup) says
+            # nothing about when the files were deleted. Manifest
+            # entries use their created_at (or the dir-mtime fallback
+            # from list_trash when the manifest lacks it).
+            if cutoff and entry.get("manifest_missing"):
+                if self.delete_trash(entry["trash_id"]):
+                    removed += 1
+                continue
             if cutoff and created and created < cutoff:
                 if self.delete_trash(entry["trash_id"]):
                     removed += 1
@@ -1514,8 +1828,21 @@ class TransferEngine:
                     task.error = task.error or "用户取消"
                     self._emit_finished(task)
                 else:
-                    with self.limiter.acquire():
-                        self._run_task(task)
+                    try:
+                        with self.limiter.acquire(
+                                cancelled=lambda: (
+                                    task.task_id in self.cancelled_task_ids)):
+                            self._run_task(task)
+                    except TransferCancelled:
+                        # v8 P1-1: cancelled while waiting for a
+                        # limiter slot — the task never started, so it
+                        # ends "已取消", not "失败". (_run_task handles
+                        # its own cancellations internally and never
+                        # propagates them, so this only catches the
+                        # acquire() wait.)
+                        task.status = "已取消"
+                        task.error = task.error or "用户取消"
+                        self._emit_finished(task)
             except Exception as exc:
                 # A callback / engine bug must not stall this device's
                 # queue: mark the task failed and keep going.
@@ -1612,7 +1939,8 @@ class TransferEngine:
             overflow = len(self.tasks) - MAX_RETAINED_TASKS
             if overflow <= 0:
                 return
-            terminal = {"完成", "失败", "已取消", "待确认"}
+            terminal = {"完成", "失败", "已取消", "待确认", "attention",
+                        "已转移"}
             for task_id, task in list(self.tasks.items()):
                 if overflow <= 0:
                     break
@@ -1652,7 +1980,9 @@ class TransferEngine:
 
     def _stall_watchdog(self, task: TransferTask,
                         stall_event: threading.Event,
-                        stop_event: threading.Event) -> None:
+                        stop_event: threading.Event,
+                        data_phase: Optional[threading.Event] = None,
+                        worker_ident: Optional[int] = None) -> None:
         """v7 M1: stall watchdog for one running task.
 
         Runs on its own thread while _run_task is blocked inside the
@@ -1667,11 +1997,27 @@ class TransferEngine:
         and asks the connection to abort (which also releases a
         stalled fake / real socket). During retry backoff ("重试中")
         the clock is reset, never fired. Never raises.
+
+        v8 P2-2: the clock only runs during the DATA phase
+        (``data_phase`` set — _run_task sets it immediately before
+        conn.upload()/conn.download() and clears it after). While the
+        task waits for the connection (_wait_for_connection_free) or
+        probes, the clock is suspended — the old code fired during
+        the busy-wait and aborted the thumbnail worker's connection.
+        On firing, the connection is only aborted when this task's
+        own worker owns it (``_transfer_owner == worker_ident``) —
+        never another thread's transfer.
         """
         last_seen = self._progress_snapshot(task)
         last_change = time.monotonic()
         while not stop_event.wait(0.2):
             if task.status != "传输中":
+                last_seen = self._progress_snapshot(task)
+                last_change = time.monotonic()
+                continue
+            if data_phase is not None and not data_phase.is_set():
+                # Not in the data phase yet (busy-wait / probes) —
+                # suspend the clock instead of timing the wait.
                 last_seen = self._progress_snapshot(task)
                 last_change = time.monotonic()
                 continue
@@ -1681,9 +2027,20 @@ class TransferEngine:
                 last_change = time.monotonic()
                 continue
             if time.monotonic() - last_change >= self.stall_timeout_seconds:
+                conn = self.connections.get(task.device_id)
+                owner = (getattr(conn, "_transfer_owner", None)
+                         if conn is not None else None)
+                if (owner is not None and worker_ident is not None
+                        and owner != worker_ident):
+                    # The connection belongs to another thread (a
+                    # thumbnail/search worker grabbed it after the
+                    # data phase started) — do not abort it, just
+                    # reset the clock and keep watching.
+                    last_seen = snapshot
+                    last_change = time.monotonic()
+                    continue
                 stall_event.set()
                 try:
-                    conn = self.connections.get(task.device_id)
                     if conn is not None:
                         conn.request_abort()
                 except Exception:
@@ -1721,6 +2078,16 @@ class TransferEngine:
         # transfer the same bytes twice.
         if task.status == "完成":
             return
+        if task.task_id in self.cancelled_task_ids:
+            # v8 P1-1: cancelled between dequeue and start (the worker
+            # checked before acquire(), the cancel landed during the
+            # wait, and acquire() let it through because the permit
+            # freed first). Never transfer; the worker's acquire path
+            # covers the same case, this is the direct-call safety net.
+            task.status = "已取消"
+            task.error = task.error or "用户取消"
+            self._emit_finished(task)
+            return
         if task.paused:
             # Paused between dequeue and start: never transfer, just
             # tell the UI (history is skipped for paused tasks).
@@ -1748,9 +2115,15 @@ class TransferEngine:
         stall_event = threading.Event()
         task.stall_event = stall_event
         watchdog_stop = threading.Event()
+        # v8 P2-2: the watchdog only times the DATA phase — set
+        # immediately before conn.upload()/conn.download(), cleared
+        # after. While the task waits for the connection or probes,
+        # the clock is suspended (see _stall_watchdog).
+        data_phase = threading.Event()
         watchdog = threading.Thread(
             target=self._stall_watchdog,
-            args=(task, stall_event, watchdog_stop),
+            args=(task, stall_event, watchdog_stop, data_phase,
+                  threading.get_ident()),
             name=f"ftp-watchdog-{task.task_id[:8]}", daemon=True)
         watchdog.start()
         # v5 S2: uploads get recovery attempts too (they used to have
@@ -1851,21 +2224,27 @@ class TransferEngine:
                             raise
                         except Exception as exc:
                             debug_log(f"上传前空间探针失败（不拦截）: {exc!r}")
-                        final_name = conn.upload(
-                            path,
-                            lambda done, total: self._task_progress(
-                                task, done, total, started),
-                            cancel_event,
-                            remote_name=rel or None,
-                            conflict_policy=(task.conflict_policy_override
-                                             or self.conflict_policy),
-                            resume_from=task.resume_from,
-                            is_paused=lambda: task.paused,
-                            task_id=task.task_id,
-                            rate_limiter=self._limiter_for(task.device_id),
-                            force_restart=task.force_restart,
-                            local_mtime=task.local_mtime,
-                            stall_event=stall_event)
+                        # v8 P2-2: the data phase starts here — the
+                        # watchdog times this call only.
+                        data_phase.set()
+                        try:
+                            final_name = conn.upload(
+                                path,
+                                lambda done, total: self._task_progress(
+                                    task, done, total, started),
+                                cancel_event,
+                                remote_name=rel or None,
+                                conflict_policy=(task.conflict_policy_override
+                                                 or self.conflict_policy),
+                                resume_from=task.resume_from,
+                                is_paused=lambda: task.paused,
+                                task_id=task.task_id,
+                                rate_limiter=self._limiter_for(task.device_id),
+                                force_restart=task.force_restart,
+                                local_mtime=task.local_mtime,
+                                stall_event=stall_event)
+                        finally:
+                            data_phase.clear()
                         assert isinstance(final_name, str), \
                             f"upload() must return str, got {type(final_name)}"
                         task.remote_path = REMOTE_ROOT + final_name
@@ -1882,19 +2261,39 @@ class TransferEngine:
                             task.remote_path[len(REMOTE_ROOT):]
                             if task.remote_path.startswith(REMOTE_ROOT)
                             else task.remote_path, REMOTE_ROOT)
-                        # v6 M2: capture the remote file's mtime on
-                        # the first attempt so a later resume can tell
-                        # whether the server file was swapped between
-                        # attempts (same size, new content). Persisted
-                        # in the queue, so a restart keeps it too.
-                        if not task.remote_mtime:
-                            try:
-                                task.remote_mtime = (
-                                    conn.remote_mtime(rel) or 0.0)
-                            except Exception:
-                                task.remote_mtime = 0.0
-                            if task.remote_mtime:
-                                self.save_queue_to_disk()
+                        # v6 M2 / v8 A3: the remote file's mtime.
+                        # The FIRST capture is kept as the resume
+                        # guard's reference (expected_remote_mtime):
+                        # a later resume must prove the server file is
+                        # still the same file the temp was written
+                        # from. The "newer" gate itself uses a FRESH
+                        # reading on EVERY attempt (v7 captured it
+                        # once and reused a stale value after a retry
+                        # or a restart), compared with the shared
+                        # three-way rule (utils.compare_mtime) — the
+                        # same rule the upload gate uses. The fresh
+                        # value is also what task.remote_mtime (and
+                        # the queue) is updated to.
+                        expected_mtime = task.remote_mtime or None
+                        try:
+                            # v8 A3: the connection is closed between
+                            # attempts, so probe only AFTER reconnecting
+                            # — _remote_mtime_candidates returns []
+                            # when self.ftp is None, and without this
+                            # every retry degrades to rename ("远端时间
+                            # 不可读") instead of reading the fresh
+                            # mtime. A failed reconnect is caught
+                            # below (candidates=[] -> rename-download
+                            # -> download() raises the same error and
+                            # the engine retries).
+                            conn.ensure_connected()
+                            candidates = conn.remote_mtime_candidates(rel)
+                        except Exception:
+                            candidates = []
+                        if (candidates
+                                and candidates[0] != task.remote_mtime):
+                            task.remote_mtime = candidates[0]
+                            self.save_queue_to_disk()
                         # v7 M6 (download side): only download when
                         # the remote file is newer than the local one.
                         # A missing local file, or an unreadable
@@ -1910,6 +2309,9 @@ class TransferEngine:
                         # it degrades to the rename behaviour and the
                         # hint is recorded on the connection (same
                         # last_policy_degraded the upload path uses).
+                        # v8 A3: the verdict is compare_mtime's —
+                        # "ambiguous" (the readings straddle local)
+                        # also degrades to rename, never guesses.
                         newer_overwrite = False
                         if policy == "newer":
                             try:
@@ -1918,11 +2320,10 @@ class TransferEngine:
                                     if Path(task.local_path).exists() else 0.0)
                             except OSError:
                                 local_mtime = 0.0
-                            remote_mtime = task.remote_mtime or 0.0
-                            if remote_mtime and local_mtime:
-                                # 2 s tolerance, same as the precise
-                                # MDTM compare in the upload path.
-                                if remote_mtime <= local_mtime + 2:
+                            if candidates and local_mtime:
+                                verdict = compare_mtime(
+                                    local_mtime, candidates, 2)
+                                if verdict in ("same", "local_newer"):
                                     task.skipped = True
                                     task.skip_reason = "已是最新"
                                     task.verified = True
@@ -1935,8 +2336,14 @@ class TransferEngine:
                                     debug_log(f"newer 策略：本地文件已是最新，"
                                               f"跳过下载: {task.task_id}")
                                     break
-                                newer_overwrite = True
-                            elif not remote_mtime:
+                                if verdict == "remote_newer":
+                                    newer_overwrite = True
+                                else:  # "ambiguous"
+                                    conn.last_policy_degraded = (
+                                        "newer→rename（远端时间不确定）")
+                                    debug_log("newer 策略：远端时间不确定，"
+                                              "改按重命名下载")
+                            elif not candidates:
                                 conn.last_policy_degraded = (
                                     "newer→rename（远端时间不可读）")
                                 debug_log("newer 策略：远端时间不可读，"
@@ -1953,23 +2360,35 @@ class TransferEngine:
                                 f"本地空间不足，还缺 {format_size(missing)}"
                                 f"（需要 {format_size(task.size)}，"
                                 f"可用 {format_size(free)}）")
-                        final_path = conn.download(
-                            rel, Path(task.local_path),
-                            lambda done, total: self._task_progress(
-                                task, done, total or task.size, started),
-                            task.size, cancel_event,
-                            resume_from=task.resume_from,
-                            is_paused=lambda: task.paused,
-                            rate_limiter=self._limiter_for(task.device_id),
-                            expected_remote_mtime=(task.remote_mtime
-                                                   or None),
-                            stall_event=stall_event,
-                            overwrite_existing=newer_overwrite)
+                        # v8 P2-2: the data phase starts here — the
+                        # watchdog times this call only.
+                        data_phase.set()
+                        try:
+                            final_path = conn.download(
+                                rel, Path(task.local_path),
+                                lambda done, total: self._task_progress(
+                                    task, done, total or task.size, started),
+                                task.size, cancel_event,
+                                resume_from=task.resume_from,
+                                is_paused=lambda: task.paused,
+                                rate_limiter=self._limiter_for(task.device_id),
+                                expected_remote_mtime=expected_mtime,
+                                stall_event=stall_event,
+                                overwrite_existing=newer_overwrite)
+                        finally:
+                            data_phase.clear()
                         task.local_path = str(final_path)
                         # v7 M3: keep the remote file's mtime on the
-                        # downloaded file (photos sort by date again);
-                        # no timestamp, no write, no error.
-                        if task.remote_mtime:
+                        # downloaded file (photos sort by date again).
+                        # v8 A3: only when the candidates are
+                        # unambiguous — a single reading, or all within
+                        # tolerance. With two disagreeing readings the
+                        # true mtime is unknown, and writing the UTC
+                        # reading would stamp the file up to a timezone
+                        # off; no timestamp is better than a wrong one.
+                        if (task.remote_mtime and candidates and all(
+                                abs(c - candidates[0]) <= 2
+                                for c in candidates)):
                             try:
                                 os.utime(final_path,
                                          (task.remote_mtime,

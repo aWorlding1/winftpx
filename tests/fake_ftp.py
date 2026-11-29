@@ -124,6 +124,19 @@ class FakeFTP:
         # Sleep this long per RETR chunk (slow-download tests; the
         # STOR twin already exists as stor_chunk_delay).
         self.retr_chunk_delay = 0.0
+        # v8 fault-injection modes.
+        # MDTM answers with the mtime as LOCAL wall clock instead of
+        # UTC (many phone FTP servers do this — the P1-3/P2-1 root
+        # cause). MLSD "modify" stays UTC: the code paths that read
+        # it only use it for an equality check (any candidate within
+        # tolerance), never for ordering.
+        self.mdtm_local_time = False
+        # The next FULL listing attempt fails on every route (MLSD,
+        # then LIST, then NLST) and the flag is consumed by that
+        # attempt; the following listing succeeds. M9's "retry the
+        # list load once" path. (Consumed in nlst, the last-resort
+        # route — a direct mlsd-only caller would see it stay set.)
+        self.list_fail_once = False
 
     def _stall_forever(self):
         """v7 M1: stop making progress until the connection is closed
@@ -203,9 +216,13 @@ class FakeFTP:
             rel = self._resolve(str(cmd).split(None, 1)[1])
             if rel in self.mtimes:
                 import datetime
-                stamp = datetime.datetime.fromtimestamp(
-                    self.mtimes[rel], datetime.timezone.utc).strftime(
-                        "%Y%m%d%H%M%S")
+                if self.mdtm_local_time:
+                    stamp = datetime.datetime.fromtimestamp(
+                        self.mtimes[rel]).strftime("%Y%m%d%H%M%S")
+                else:
+                    stamp = datetime.datetime.fromtimestamp(
+                        self.mtimes[rel], datetime.timezone.utc).strftime(
+                            "%Y%m%d%H%M%S")
                 return f"213 {stamp}"
             if rel not in self.files:
                 raise Exception("550 not found")
@@ -240,7 +257,7 @@ class FakeFTP:
         # counts attempts, not successes).
         self._count("MLSD")
         rel = _clean(path) if path else self.cwd_rel
-        if self.mlsd_fail:
+        if self.mlsd_fail or self.list_fail_once:
             raise Exception("500 MLSD not supported")
         count = 0
         for name, (is_dir, size) in sorted(self._children(rel).items()):
@@ -265,7 +282,7 @@ class FakeFTP:
 
     def retrlines(self, cmd, callback):
         self._count("LIST")
-        if self.list_fail:
+        if self.list_fail or self.list_fail_once:
             raise Exception("500 LIST failed")
         for name, (is_dir, size) in sorted(self._children(self.cwd_rel).items()):
             perms = "drwxr-xr-x" if is_dir else "-rw-r--r--"
@@ -274,6 +291,11 @@ class FakeFTP:
     def nlst(self, path=None):
         self._count("NLST")
         if self.nlst_fail:
+            raise Exception("500 NLST failed")
+        if self.list_fail_once:
+            # Consumed by the first full listing attempt (see the
+            # flag's comment): this attempt fails, the next succeeds.
+            self.list_fail_once = False
             raise Exception("500 NLST failed")
         rel = _clean(path) if path else self.cwd_rel
         prefix = f"{rel}/" if rel else ""

@@ -82,6 +82,14 @@ class Device:
     # v7 S2: per-device speed limit in KB/s (0 = follow the global
     # limit). Old devices.json files without it load as 0.
     speed_limit_kbps: int = 0
+    # v8 M6: last IP this device was seen online at (updated on scan
+    # success, auto-refresh success and manual refresh / connect
+    # success). "" = never seen. Used to warn when the IP changed.
+    last_seen_ip: str = ""
+    # v8 S2: per-device download folder; "" = follow the global
+    # last_download_dir. The UI resolves per-device first, global
+    # second, LOCAL_ROOT last.
+    last_download_dir: str = ""
 
     def __repr__(self) -> str:
         # Passwords must never appear in logs via a dataclass repr.
@@ -91,7 +99,9 @@ class Device:
                 f"username={self.username!r}, password={'***' if self.password else ''!r}, "
                 f"last_seen={self.last_seen!r}, group={self.group!r}, "
                 f"pinned={self.pinned!r}, note={self.note!r}, "
-                f"speed_limit_kbps={self.speed_limit_kbps!r})")
+                f"speed_limit_kbps={self.speed_limit_kbps!r}, "
+                f"last_seen_ip={self.last_seen_ip!r}, "
+                f"last_download_dir={self.last_download_dir!r})")
 
     def __post_init__(self):
         # Audit #16: validate / normalise instead of silently building
@@ -169,6 +179,9 @@ class Device:
             self.speed_limit_kbps = max(0, int(self.speed_limit_kbps))
         except (TypeError, ValueError):
             self.speed_limit_kbps = 0
+        # v8 M6 / S2: plain optional strings.
+        self.last_seen_ip = str(self.last_seen_ip or "")
+        self.last_download_dir = str(self.last_download_dir or "")
 
     @property
     def host(self) -> str:
