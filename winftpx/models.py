@@ -28,11 +28,16 @@ class TransferSkipped(Exception):
 
     Not a failure: the engine marks the task complete with
     ``task.skipped = True`` so the UI can show "已跳过" instead of 失败.
+    ``unchanged=True`` means the remote file was compared (size, and
+    mtime when available) and found identical — the UI shows
+    "已跳过（未改动）".
     """
 
-    def __init__(self, message: str, final_name: str = ""):
+    def __init__(self, message: str, final_name: str = "",
+                 unchanged: bool = False):
         super().__init__(message)
         self.final_name = final_name
+        self.unchanged = unchanged
 
 
 @dataclass
@@ -51,6 +56,22 @@ class Device:
     # remote path (e.g. "/storage/emulated/0/windows_ftp/照片") or ""
     # for the root. Persisted per device by ConfigManager (v4).
     last_remote_dir: str = ""
+    # v5 M1: FTP account credentials (optional; empty = anonymous
+    # login as before). Stored in devices.json as-is; NEVER logged —
+    # see __repr__ below, which masks the password.
+    username: str = ""
+    password: str = ""
+    # v5 M9: last time this device answered a probe / connected,
+    # local time "YYYY-MM-DD HH:MM" or "" when never seen online.
+    last_seen: str = ""
+
+    def __repr__(self) -> str:
+        # Passwords must never appear in logs via a dataclass repr.
+        return (f"Device(id={self.id!r}, host_suffix={self.host_suffix!r}, "
+                f"name={self.name!r}, prefix={self.prefix!r}, port={self.port!r}, "
+                f"enabled={self.enabled!r}, last_remote_dir={self.last_remote_dir!r}, "
+                f"username={self.username!r}, password={'***' if self.password else ''!r}, "
+                f"last_seen={self.last_seen!r})")
 
     def __post_init__(self):
         # Audit #16: validate / normalise instead of silently building
@@ -61,10 +82,31 @@ class Device:
         if self.prefix and self.prefix[0].isdigit() and not self.prefix.endswith("."):
             # An IPv4-style prefix without its trailing dot.
             self.prefix += "."
+        # v5 audit §2.11: a "prefix" that is already a complete IPv4
+        # address ("192.168.101.5") would build a nonsense host
+        # ("192.168.101.5.10"). Reject that at the model layer. A
+        # letter-containing prefix is only rejected when a numeric
+        # suffix will be appended ("example.com" + "10" =
+        # "example.com10"); a bare hostname prefix with an empty
+        # suffix IS the host, so it stays legal.
+        if self.prefix:
+            bare = self.prefix.rstrip(".")
+            parts = bare.split(".")
+            if all(p.isdigit() for p in parts) and len(parts) > 3:
+                raise ValueError(
+                    f"网段前缀无效: {self.prefix!r}（看起来像完整 IP，不是网段前缀）")
         suffix = str(self.host_suffix or "").strip()
         self.host_suffix = suffix
         if suffix and (not suffix.isdigit() or not 0 <= int(suffix) <= 255):
             raise ValueError(f"IP 最后一段无效: {suffix!r}（必须是 0–255）")
+        if suffix == "0":
+            # .0 is the network address of a /24, not a host.
+            raise ValueError("IP 最后一段无效: '0' 是网络地址，不能作为设备地址")
+        if suffix and self.prefix and any(c.isalpha() for c in self.prefix.rstrip(".")) \
+                and not self.prefix.endswith("."):
+            raise ValueError(
+                f"网段前缀无效: {self.prefix!r}（主机名前缀须以 . 结尾，"
+                f"否则会拼出 {self.prefix}{suffix} 这样的地址）")
         try:
             self.port = int(self.port)
         except (TypeError, ValueError):
@@ -78,6 +120,15 @@ class Device:
         self.last_remote_dir = str(self.last_remote_dir or "")
         if self.last_remote_dir and not self.last_remote_dir.startswith("/"):
             self.last_remote_dir = ""
+        # v5 M1 / M9: optional credentials + last-seen timestamp.
+        self.username = str(self.username or "")
+        self.password = str(self.password or "")
+        self.last_seen = str(self.last_seen or "")
+        if self.last_seen:
+            import re as _re
+            if not _re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}",
+                                 self.last_seen):
+                self.last_seen = ""
 
     @property
     def host(self) -> str:
@@ -141,6 +192,25 @@ class TransferTask:
     # from task.transferred and passed to the FTP layer on re-run.
     paused: bool = False
     resume_from: int = 0
+    # v5 S1: True once the size check after the transfer passed (or
+    # the file was proven identical and skipped). False means "not
+    # verified" — e.g. the server does not support SIZE, or the
+    # remote size was unknown — not "failed".
+    verified: bool = False
+    # v5 M8/S3: why this task was skipped, "" or "未改动" (content
+    # compared identical). The UI shows "已跳过（未改动）" for the
+    # latter instead of a plain "已跳过".
+    skip_reason: str = ""
+    # v5 M7: True when this task only creates a remote directory
+    # (empty folder upload) — no bytes are sent.
+    is_dir: bool = False
+    # v5 §2.1: local file mtime (epoch seconds) captured at enqueue
+    # time. resume_task() compares it with the live file: a changed
+    # local file discards the server temp and restarts from zero.
+    local_mtime: float = 0.0
+    # v5 §2.1: set by resume_task() when the local file changed since
+    # enqueue; upload() then deletes the stale temp and restarts.
+    force_restart: bool = False
 
 
 @dataclass
@@ -158,6 +228,10 @@ class LocalFileItem:
     # "照片/2026/a.jpg" or "a.jpg" for a flat file. Set by the UI when
     # a whole folder is queued; empty means "basename under the root".
     remote_rel_path: str = ""
+    # v5 M7: True when this item is a directory (an empty folder being
+    # uploaded with its structure). The engine creates the remote
+    # directory and sends no bytes.
+    is_dir: bool = False
 
 
 @dataclass
@@ -170,6 +244,9 @@ class HistoryRecord:
     size: int
     status: str
     error: str = ""
+    # v5 S1: the transfer's size check passed (or the file was proven
+    # identical and skipped). The UI shows "已校验" for True.
+    verified: bool = False
 
     def __post_init__(self):
         try:
@@ -183,3 +260,4 @@ class HistoryRecord:
         for attr in ("direction", "device_id", "device_name", "file_name",
                      "status", "error"):
             setattr(self, attr, str(getattr(self, attr) or ""))
+        self.verified = bool(self.verified)

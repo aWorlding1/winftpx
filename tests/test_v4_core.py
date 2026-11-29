@@ -49,9 +49,12 @@ def _engine(tmp, manager, history=None):
     return engine, history
 
 
-def _upload_temp_name(device, final_rel, local_path):
-    key = uuid.uuid5(uuid.NAMESPACE_URL,
-                     f"{device.id}|{final_rel}|{local_path}").hex[:8]
+def _upload_temp_name(device, final_rel, local_path, task_id=""):
+    # v5: the temp key includes the task id when the engine runs the
+    # upload (direct conn.upload calls keep the v4 key).
+    key_src = (f"{device.id}|{final_rel}|{local_path}|{task_id}"
+               if task_id else f"{device.id}|{final_rel}|{local_path}")
+    key = uuid.uuid5(uuid.NAMESPACE_URL, key_src).hex[:8]
     stem = final_rel.rsplit("/", 1)[-1]
     return f"{stem}.{key}.uploading"
 
@@ -507,7 +510,8 @@ def test_pause_resume_running_upload_keeps_offset():
             assert engine.tasks[task_id].status == "已暂停"
             offset = engine.tasks[task_id].transferred
             assert offset > 0
-            temp_name = _upload_temp_name(device, "big.bin", str(src))
+            temp_name = _upload_temp_name(device, "big.bin", str(src),
+                                          task_id=task_id)
             assert temp_name in fake.files, "server temp must survive a pause"
             assert len(fake.files[temp_name]) == offset, \
                 (len(fake.files[temp_name]), offset)

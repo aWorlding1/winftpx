@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import csv
 import datetime
-import inspect
 import threading
 import uuid
 from typing import List, Optional
@@ -13,7 +12,7 @@ from typing import List, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget,
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QLineEdit, QMessageBox,
 )
@@ -66,6 +65,16 @@ def _copy(text: str) -> None:
     QApplication.clipboard().setText(text)
 
 
+class ClickableLabel(QLabel):
+    """A label that emits ``clicked`` (v5 M5: '加载失败，点我重试')."""
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
 class DeviceDialog(QDialog):
     def __init__(self, parent, device: Optional[Device], presets: List[str]):
         super().__init__(parent)
@@ -92,6 +101,19 @@ class DeviceDialog(QDialog):
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(device.port if device else DEFAULT_PORT)
         layout.addRow("端口：", self.port_spin)
+        # v5 M1: FTP account login. Empty username = anonymous login
+        # (the old behaviour). The password is masked and never logged;
+        # the fields are read with getattr so the dialog also works
+        # before the core Device gains the fields.
+        self.username_edit = QLineEdit(
+            getattr(device, "username", "") or "" if device else "")
+        self.username_edit.setPlaceholderText("留空为匿名登录")
+        layout.addRow("用户名：", self.username_edit)
+        self.password_edit = QLineEdit(
+            getattr(device, "password", "") or "" if device else "")
+        self.password_edit.setEchoMode(QLineEdit.Password)
+        self.password_edit.setPlaceholderText("留空为无密码")
+        layout.addRow("密码：", self.password_edit)
         self.enabled_check = QCheckBox("启用此设备")
         self.enabled_check.setChecked(device.enabled if device else True)
         layout.addRow(self.enabled_check)
@@ -126,19 +148,35 @@ class DeviceDialog(QDialog):
             d.host_suffix = self.suffix_edit.text().strip()
             d.port = self.port_spin.value()
             d.enabled = self.enabled_check.isChecked()
+            # v5 M1: setattr, not kwargs — Device has no such fields
+            # until the core v5 work lands; the in-memory device still
+            # carries the credentials for the FTP layer to use.
+            # (Persisting them needs the core config.py update.)
+            setattr(d, "username", self.username_edit.text().strip())
+            setattr(d, "password", self.password_edit.text())
             return d
-        return Device(
+        d = Device(
             id="device_" + uuid.uuid4().hex[:10],
             host_suffix=self.suffix_edit.text().strip(),
             name=self.name_edit.text().strip(),
             prefix=self.result_prefix,
             port=self.port_spin.value(),
             enabled=self.enabled_check.isChecked())
+        setattr(d, "username", self.username_edit.text().strip())
+        setattr(d, "password", self.password_edit.text())
+        return d
 
 
 class LanScanDialog(QDialog):
-    """Scan the local /24 for FTP servers (v4).
+    """Scan the local /24 for FTP servers (v4, reworked in v5).
 
+    v5 U3: the dialog does NOT auto-scan on open — there is a
+    "开始扫描" button, so the user can edit the prefix first; an
+    invalid prefix only warns and can be fixed and retried. After a
+    finished scan the prefix can be changed and the scan re-run.
+    v5 M4: the real ``on_progress`` callback is wired directly (the
+    v4 inspect probe is gone); only a core that predates it falls
+    back to a busy bar, and that path is marked legacy.
     The scan runs in a worker thread; results arrive through Qt
     signals, so the parent's on_found / on_finished callbacks always
     run on the GUI thread. Cancel sets the stop event; the dialog
@@ -166,6 +204,7 @@ class LanScanDialog(QDialog):
         self._cancelled = False
         self._done = False
         self._error = ""
+        self._legacy_progress = False
 
         layout = QVBoxLayout(self)
         form = QHBoxLayout()
@@ -175,20 +214,23 @@ class LanScanDialog(QDialog):
         form.addWidget(self.prefix_edit, 1)
         layout.addLayout(form)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 0)  # busy until a count arrives
+        self.progress.setRange(0, 255)
+        self.progress.setValue(0)
         layout.addWidget(self.progress)
-        self.status_label = QLabel("准备扫描…")
+        self.status_label = QLabel("修改网段前缀后，点“开始扫描”。")
         layout.addWidget(self.status_label)
         layout.addWidget(QLabel("已发现的设备："))
         self.found_list = QListWidget()
         layout.addWidget(self.found_list, 1)
         row = QHBoxLayout()
+        self.start_btn = QPushButton("开始扫描")
+        self.start_btn.clicked.connect(self.start)
         self.cancel_btn = QPushButton("取消")
         self.cancel_btn.clicked.connect(self._cancel)
         self.close_btn = QPushButton("关闭")
-        self.close_btn.setEnabled(False)
         self.close_btn.clicked.connect(self.accept)
         row.addStretch()
+        row.addWidget(self.start_btn)
         row.addWidget(self.cancel_btn)
         row.addWidget(self.close_btn)
         layout.addLayout(row)
@@ -197,38 +239,68 @@ class LanScanDialog(QDialog):
         self.scan_finished.connect(self._handle_finished)
 
     def start(self):
+        if self._done:
+            # Re-scan after a finished scan: reset all state first.
+            self._reset_for_rescan()
+        elif self._stop.is_set():
+            return  # already stopping
         prefix = self.prefix_edit.text().strip() or self._prefix
         # A /24 scan needs exactly 3 octets; anything else would
-        # probe nonsense hostnames.
+        # probe nonsense hostnames. Invalid: warn and let the user
+        # fix the prefix and press 开始扫描 again (v5 U3).
         if not is_valid_ip_prefix(prefix) or prefix.count(".") != 3:
             QMessageBox.warning(
                 self, "网段前缀不对",
-                "网段前缀应为 3 段数字加末尾的点，例如 192.168.101.。")
+                "网段前缀应为 3 段数字加末尾的点，例如 192.168.101.。\n"
+                "请改好前缀后再点“开始扫描”。")
             return
         self._prefix = prefix
         self.prefix_edit.setEnabled(False)
+        self.start_btn.setEnabled(False)
         self._update_status()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         kwargs = dict(prefix=self._prefix, ports=(2121, 21), timeout=0.5,
                       max_workers=64, on_found=self._emit_found,
+                      on_progress=self._emit_progress,
                       stop_event=self._stop)
-        # Live "已扫 x/255" counts only if the core scan supports an
-        # on_progress callback; otherwise the bar stays busy and the
-        # final label reports 255/255.
-        try:
-            if "on_progress" in inspect.signature(self._scan_fn).parameters:
-                kwargs["on_progress"] = self._emit_progress
-        except (TypeError, ValueError):
-            pass
         try:
             results = self._scan_fn(**kwargs)
             count = len(results) if results is not None else self._found_count
+        except TypeError as exc:
+            # Legacy core predating the v5 on_progress contract:
+            # retry without it (progress bar stays busy, final count
+            # is still reported). Any other TypeError is a real bug.
+            if "on_progress" not in str(exc):
+                self._error = str(exc)
+                count = self._found_count
+            else:
+                self._legacy_progress = True
+                self.progressed.emit(-1, 255)
+                kwargs.pop("on_progress", None)
+                try:
+                    results = self._scan_fn(**kwargs)
+                    count = len(results) if results is not None \
+                        else self._found_count
+                except Exception as exc2:
+                    self._error = str(exc2)
+                    count = self._found_count
         except Exception as exc:
             self._error = str(exc)
             count = self._found_count
-        self.scan_finished.emit(count, self._cancelled)
+        # P1-1: the dialog may already be gone if the main window
+        # closed mid-scan — never let the final emit raise in the
+        # worker thread.
+        try:
+            self.scan_finished.emit(count, self._cancelled)
+        except RuntimeError:
+            pass
+
+    def stop_scan(self):
+        """Public stop (v5 P1-1): the main window calls this on close
+        so the worker finishes before the dialog is destroyed."""
+        self._cancel()
 
     def _emit_found(self, server):
         self.found.emit(server)
@@ -247,6 +319,11 @@ class LanScanDialog(QDialog):
         self._on_found(server, self._prefix)
 
     def _handle_progress(self, scanned: int, total: int):
+        if scanned < 0:
+            # Legacy core without on_progress: busy bar.
+            self.progress.setRange(0, 0)
+            self._update_status()
+            return
         self._scanned = max(0, scanned)
         self._total = max(1, total)
         self.progress.setRange(0, self._total)
@@ -270,6 +347,11 @@ class LanScanDialog(QDialog):
         self.progress.setValue(self._total)
         self.cancel_btn.setEnabled(False)
         self.close_btn.setEnabled(True)
+        # Allow changing the prefix and scanning again without
+        # reopening the dialog (Tk parity, v5 U3).
+        self.prefix_edit.setEnabled(True)
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("再次扫描")
         if self._error:
             self.status_label.setText(f"扫描失败：{self._error}")
         else:
@@ -277,6 +359,23 @@ class LanScanDialog(QDialog):
         self._on_finished(count, cancelled)
         if cancelled:
             self.accept()
+
+    def _reset_for_rescan(self):
+        self._stop.clear()
+        self._found_count = 0
+        self._scanned = 0
+        self._total = 255
+        self._cancelled = False
+        self._done = False
+        self._error = ""
+        self._legacy_progress = False
+        self.found_list.clear()
+        self.progress.setRange(0, 255)
+        self.progress.setValue(0)
+        self.cancel_btn.setEnabled(True)
+        self.cancel_btn.setText("取消")
+        self.close_btn.setEnabled(False)
+        self.status_label.setText("修改网段前缀后，点“开始扫描”。")
 
     def _cancel(self):
         if self._done:
@@ -351,7 +450,11 @@ class PrefixDialog(QDialog):
 
 class RuntimeSettingsDialog(QDialog):
     def __init__(self, parent, runtime: dict, reduce_motion: bool = False,
-                 conflict_policy: str = "rename"):
+                 conflict_policy: str = "rename", speed_limit_kbps: int = 0,
+                 retry_download_attempts: int = 3,
+                 retry_upload_attempts: int = 2,
+                 retry_backoff_seconds: float = 0.5,
+                 follow_system_theme: bool = False):
         super().__init__(parent)
         self.setWindowTitle("运行性能设置")
         layout = QFormLayout(self)
@@ -374,9 +477,38 @@ class RuntimeSettingsDialog(QDialog):
         index = self.conflict_combo.findData(conflict_policy)
         self.conflict_combo.setCurrentIndex(index if index >= 0 else 0)
         layout.addRow("同名文件冲突：", self.conflict_combo)
+        # v5 M10: global speed limit, 0 = unlimited.
+        self.speed_spin = QSpinBox()
+        self.speed_spin.setRange(0, 102400)
+        self.speed_spin.setValue(max(0, int(speed_limit_kbps or 0)))
+        self.speed_spin.setSuffix(" KB/s")
+        layout.addRow("限速 (0 = 不限)：", self.speed_spin)
+        # v5 S7: retry policy, aligned with the core config model —
+        # TOTAL attempts (1 = no retry), split by direction, plus the
+        # base backoff. The engine picks them up via
+        # set_retry_settings() once the core v5 work lands; until
+        # then the values are only persisted in settings.
+        self.retry_dl_spin = QSpinBox(); self.retry_dl_spin.setRange(1, 5)
+        self.retry_dl_spin.setValue(
+            max(1, min(5, int(retry_download_attempts or 3))))
+        layout.addRow("下载总尝试次数 (1 = 不重试)：", self.retry_dl_spin)
+        self.retry_ul_spin = QSpinBox(); self.retry_ul_spin.setRange(1, 5)
+        self.retry_ul_spin.setValue(
+            max(1, min(5, int(retry_upload_attempts or 2))))
+        layout.addRow("上传总尝试次数 (1 = 不重试)：", self.retry_ul_spin)
+        self.backoff_spin = QDoubleSpinBox()
+        self.backoff_spin.setRange(0.0, 10.0)
+        self.backoff_spin.setSingleStep(0.5)
+        self.backoff_spin.setValue(max(0.0, float(retry_backoff_seconds or 0.0)))
+        self.backoff_spin.setSuffix(" 秒")
+        layout.addRow("重试退避间隔 (0–10 秒)：", self.backoff_spin)
         self.reduce_check = QCheckBox("减少动态效果")
         self.reduce_check.setChecked(bool(reduce_motion))
         layout.addRow(self.reduce_check)
+        # v5 S10: follow the OS light/dark setting when available.
+        self.follow_theme_check = QCheckBox("跟随系统主题")
+        self.follow_theme_check.setChecked(bool(follow_system_theme))
+        layout.addRow(self.follow_theme_check)
         buttons = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel, self)
         buttons.accepted.connect(self.accept)
@@ -397,6 +529,21 @@ class RuntimeSettingsDialog(QDialog):
     def conflict_policy(self) -> str:
         value = self.conflict_combo.currentData()
         return value if value in ("rename", "overwrite", "skip") else "rename"
+
+    def speed_limit_kbps(self) -> int:
+        return int(self.speed_spin.value())
+
+    def retry_download_attempts(self) -> int:
+        return int(self.retry_dl_spin.value())
+
+    def retry_upload_attempts(self) -> int:
+        return int(self.retry_ul_spin.value())
+
+    def retry_backoff_seconds(self) -> float:
+        return float(self.backoff_spin.value())
+
+    def follow_system_theme(self) -> bool:
+        return bool(self.follow_theme_check.isChecked())
 
 
 class HistoryDialog(QDialog):

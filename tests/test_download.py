@@ -298,7 +298,8 @@ def test_engine_remote_operations_report_via_callback():
 
 
 # ---------------------------------------------------------------- conflict policy
-def _run_upload_with_policy(tmp, fake, policy, preexisting=None):
+def _run_upload_with_policy(tmp, fake, policy, preexisting=None,
+                            local_mtime=None):
     device = _device()
     if preexisting is not None:
         fake.files["a.txt"] = preexisting
@@ -312,6 +313,9 @@ def _run_upload_with_policy(tmp, fake, policy, preexisting=None):
     engine.on_task_finished = lambda task: finished.append(task)
     src = tmp / "a.txt"
     src.write_bytes(b"NEW!")
+    if local_mtime is not None:
+        import os
+        os.utime(src, (local_mtime, local_mtime))
     item = LocalFileItem(id="i1", path=str(src), size=src.stat().st_size)
     engine.enqueue_uploads([item], [device])
     deadline = time.time() + 10
@@ -324,11 +328,22 @@ def _run_upload_with_policy(tmp, fake, policy, preexisting=None):
 
 
 def test_conflict_skip_marks_done_not_failed():
+    # v5 M8: skip now compares CONTENT (size + mtime when available),
+    # not mere existence. The remote file here is identical to the
+    # local one (same bytes; local mtime set to the fake server's
+    # MLSD timestamp "20261129090000"), so it is skipped with "未改动".
+    import datetime
+    fake_mtime = datetime.datetime(
+        2026, 11, 29, 9, 0, 0,
+        tzinfo=datetime.timezone.utc).timestamp()
     tmp = Path(tempfile.mkdtemp())
-    task, fake = _run_upload_with_policy(tmp, FakeFTP(), "skip", preexisting=b"OLD!")
+    task, fake = _run_upload_with_policy(
+        tmp, FakeFTP(), "skip", preexisting=b"NEW!", local_mtime=fake_mtime)
     assert task.status == "完成", (task.status, task.error)
     assert task.skipped is True
-    assert fake.files["a.txt"] == b"OLD!"  # untouched, nothing sent
+    assert task.skip_reason == "未改动"
+    assert task.verified is True
+    assert fake.files["a.txt"] == b"NEW!"  # untouched, nothing sent
     print("PASS conflict skip -> done + skipped, remote untouched")
 
 

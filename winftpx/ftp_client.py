@@ -63,7 +63,7 @@ from .models import (
 )
 from .utils import (
     TEMP_SUFFIX, is_transient_transfer_error, normalise_remote_rel_path,
-    unique_local_path,
+    parse_remote_time, unique_local_path,
 )
 
 # Serialises the check-then-rename of a download's final local name
@@ -72,6 +72,50 @@ _LOCAL_RESOLVE_LOCK = threading.Lock()
 
 _MAX_RECURSIVE_FILES = 10000
 _MAX_RECURSIVE_DEPTH = 32
+
+# v5 M8/S3: mtime tolerance for "same file" comparison. LIST only
+# gives minute precision and phone/PC clocks can drift a little.
+_MTIME_TOLERANCE_SECONDS = 120  # LIST "YYYY-MM-DD HH:MM" (minute precision)
+_MTIME_TOLERANCE_PRECISE_SECONDS = 2  # MDTM / MLSD (second precision)
+
+
+class TokenBucket:
+    """Thread-safe token bucket for the global speed limit (v5 M10).
+
+    One bucket is shared by all transfers (the engine owns it); the
+    rate is bytes/second, the burst capacity is one second's worth.
+    ``wait(n)`` blocks until ``n`` bytes may flow.
+    """
+
+    def __init__(self, rate_bytes_per_sec: float):
+        self._lock = threading.Lock()
+        self.rate = max(1.0, float(rate_bytes_per_sec))
+        self.capacity = self.rate
+        self._tokens = self.capacity
+        self._updated = time.monotonic()
+
+    def set_rate(self, rate_bytes_per_sec: float) -> None:
+        with self._lock:
+            self.rate = max(1.0, float(rate_bytes_per_sec))
+            self.capacity = self.rate
+            self._tokens = min(self._tokens, self.capacity)
+
+    def wait(self, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            elapsed = now - self._updated
+            self._updated = now
+            self._tokens = min(self.capacity,
+                               self._tokens + elapsed * self.rate)
+            if self._tokens >= nbytes:
+                self._tokens -= nbytes
+                return
+            deficit = nbytes - self._tokens
+            self._tokens = 0
+            sleep_s = deficit / self.rate
+        time.sleep(sleep_s)
 
 
 class FTPConnection:
@@ -92,6 +136,19 @@ class FTPConnection:
         # connect()/close() refuse to disturb another thread's transfer.
         self._transfer_owner: Optional[int] = None
         self._abort_requested = False
+        # v5 S1: set by upload()/download() after each transfer — True
+        # only when the final size was actually verified against the
+        # server. False means "not verified" (e.g. SIZE unsupported),
+        # not "failed". The engine copies these to task.verified.
+        self.last_upload_verified = True
+        self.last_download_verified = True
+        # v5 §2.11: True when the last list_recursive() stopped early
+        # (file-count or depth limit) — the UI must tell the user the
+        # listing is incomplete instead of silently dropping files.
+        self.list_truncated = False
+        # v5 M10: optional shared TokenBucket (set by the engine via
+        # set_speed_limit, or passed per call). None = unlimited.
+        self.rate_limiter: Optional[TokenBucket] = None
 
     @property
     def connected(self) -> bool:
@@ -165,7 +222,12 @@ class FTPConnection:
                     ftp.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except Exception as e:
                     debug_log(f"设置 TCP_NODELAY 失败: {e}")
-                ftp.login("anonymous", "anonymous@example.com")
+                # v5 M1: use the device's account when one is set,
+                # anonymous otherwise. The password is never logged.
+                if self.device.username:
+                    ftp.login(self.device.username, self.device.password)
+                else:
+                    ftp.login("anonymous", "anonymous@example.com")
                 ftp.encoding = "utf-8"
                 ftp.timeout = COMMAND_TIMEOUT
                 try:
@@ -182,6 +244,10 @@ class FTPConnection:
                 self.ensure_remote_root()
                 self.last_error = ""
                 self._touch()
+                # v5 M9: remember when this device was last seen
+                # online (the UI persists it via the debounced save).
+                self.device.last_seen = time.strftime(
+                    "%Y-%m-%d %H:%M", time.localtime())
                 debug_log(f"连接成功: {self.device.host}:{self.device.port}")
                 return True
             except Exception as e:
@@ -306,6 +372,13 @@ class FTPConnection:
 
     # -- listing --------------------------------------------------------
     def list_files(self, remote_dir: str = REMOTE_ROOT) -> List[RemoteFile]:
+        """List one remote directory.
+
+        v5 C1/M5: when MLSD, LIST and NLST ALL fail, this raises
+        RuntimeError("远程列表…") instead of returning [] — the caller
+        must be able to tell "the listing failed" apart from "the
+        directory is empty". An empty directory still returns [].
+        """
         rel_dir = normalise_remote_rel_path(remote_dir, REMOTE_ROOT)
         target = REMOTE_ROOT + (rel_dir + "/" if rel_dir else "")
         if self.transfer_active.is_set() and not self._is_transfer_owner():
@@ -314,7 +387,7 @@ class FTPConnection:
             self.ensure_connected()
             assert self.ftp is not None
             self.ftp.cwd(target)
-            files: List[RemoteFile] = []
+            errors = []
             # MLSD: collect into a scratch list first; if it raises
             # mid-iteration the partial results are discarded (#9)
             # instead of being duplicated by the LIST fallback.
@@ -334,12 +407,13 @@ class FTPConnection:
                     mlsd_files.append(RemoteFile(
                         name=name, size=size, modified=facts.get("modify", ""),
                         is_dir=(typ == "dir"), rel_path=rel_path))
-                files = mlsd_files
                 self._touch()
-                return sorted(files, key=lambda x: (not x.is_dir, x.name.lower()))
+                return sorted(mlsd_files,
+                              key=lambda x: (not x.is_dir, x.name.lower()))
             except Exception as e:
+                errors.append(f"MLSD: {e}")
                 debug_log(f"MLSD 失败: {e}，回退到 LIST 解析")
-            files = []
+            files: List[RemoteFile] = []
             try:
                 lines: List[str] = []
                 self.ftp.retrlines("LIST", lines.append)
@@ -351,24 +425,42 @@ class FTPConnection:
                         else:
                             parsed.rel_path = parsed.name
                         files.append(parsed)
+                self._touch()
+                return sorted(files, key=lambda x: (not x.is_dir, x.name.lower()))
             except Exception as e:
+                errors.append(f"LIST: {e}")
                 debug_log(f"LIST 失败: {e}，回退到 NLST")
-                files = []
-                try:
-                    for raw in self.ftp.nlst():
-                        name = os.path.basename(raw.rstrip("/"))
-                        if not name or name in (".", ".."):
-                            continue
+            # NLST last resort. SIZE fails on directories, so a SIZE
+            # failure is followed by a cwd probe to tell a directory
+            # from a file (v5 audit §2.11) — the probe restores cwd.
+            try:
+                for raw in self.ftp.nlst():
+                    name = os.path.basename(raw.rstrip("/"))
+                    if not name or name in (".", ".."):
+                        continue
+                    is_dir = False
+                    try:
+                        size = self.ftp.size(name) or 0
+                    except Exception:
                         try:
-                            size = self.ftp.size(name) or 0
+                            self.ftp.cwd(name)
+                            is_dir = True
+                            size = 0
+                            self.ftp.cwd(target)
                         except Exception:
                             size = 0
-                        rel_path = f"{rel_dir}/{name}" if rel_dir else name
-                        files.append(RemoteFile(name=name, size=int(size),
-                                                modified="", is_dir=False,
-                                                rel_path=rel_path))
-                except Exception as e2:
-                    debug_log(f"NLST 也失败: {e2}")
+                    rel_path = f"{rel_dir}/{name}" if rel_dir else name
+                    files.append(RemoteFile(name=name, size=int(size),
+                                            modified="", is_dir=is_dir,
+                                            rel_path=rel_path))
+            except Exception as e2:
+                errors.append(f"NLST: {e2}")
+                debug_log(f"NLST 也失败: {e2}")
+                # v5 C1: all three listing routes failed — the caller
+                # must NOT mistake this for an empty directory.
+                raise RuntimeError(
+                    "远程列表加载失败：MLSD、LIST、NLST 均失败（"
+                    + "；".join(errors) + "）") from e2
             self._touch()
             return sorted(files, key=lambda x: (not x.is_dir, x.name.lower()))
 
@@ -378,8 +470,11 @@ class FTPConnection:
         Each returned RemoteFile has ``rel_path`` relative to
         ``remote_dir``'s parent (i.e. to REMOTE_ROOT when called with
         the default). Symlink cycles are prevented with a visited set;
-        depth and file count are bounded.
+        depth and file count are bounded. When a bound stops the walk
+        early, ``self.list_truncated`` is set True so the caller can
+        tell the user the listing is incomplete (v5 audit §2.11).
         """
+        self.list_truncated = False
         root_rel = normalise_remote_rel_path(remote_dir, REMOTE_ROOT)
         result: List[RemoteFile] = []
         seen: set = set()
@@ -390,6 +485,9 @@ class FTPConnection:
                 continue
             seen.add(rel)
             if rel.count("/") >= _MAX_RECURSIVE_DEPTH:
+                self.list_truncated = True
+                debug_log(f"递归列出：目录深度达到上限 {_MAX_RECURSIVE_DEPTH}，"
+                          f"跳过 {rel}")
                 continue
             entries = self.list_files(REMOTE_ROOT + (rel + "/" if rel else ""))
             for entry in entries:
@@ -398,6 +496,7 @@ class FTPConnection:
                 else:
                     result.append(entry)
                 if len(result) >= _MAX_RECURSIVE_FILES:
+                    self.list_truncated = True
                     debug_log(f"递归列出达到上限 {_MAX_RECURSIVE_FILES} 个文件，停止")
                     return sorted(result, key=lambda x: x.rel_path.lower())
         return sorted(result, key=lambda x: x.rel_path.lower())
@@ -409,7 +508,13 @@ class FTPConnection:
     def remote_exists(self, name: str, names: Optional[set] = None,
                       remote_dir: str = REMOTE_ROOT) -> bool:
         """``name`` may be a bare filename or a '/'-separated path
-        relative to REMOTE_ROOT (e.g. "照片/a.jpg")."""
+        relative to REMOTE_ROOT (e.g. "照片/a.jpg").
+
+        v5 audit §2.7: the SIZE probe must not change cwd (the old
+        code did ``cwd(REMOTE_ROOT)`` first, so a caller uploading
+        into a subdirectory would then STOR its temp into the root).
+        SIZE takes a path, so no cwd is needed at all.
+        """
         if names is not None:
             return name in names
         rel = normalise_remote_rel_path(name, REMOTE_ROOT)
@@ -420,7 +525,6 @@ class FTPConnection:
         with self.lock:
             self.ensure_connected()
             assert self.ftp is not None
-            self.ftp.cwd(REMOTE_ROOT)
             try:
                 self.ftp.size(rel)
                 return True
@@ -470,27 +574,165 @@ class FTPConnection:
         except Exception:
             return None
 
+    def _remote_mtime(self, name: str) -> Optional[float]:
+        """MDTM probe for one remote file, epoch seconds or None when
+        the server does not support it. Best-effort only."""
+        assert self.ftp is not None
+        try:
+            reply = self.ftp.sendcmd(f"MDTM {name}")
+            match = re.search(r"(\d{14})", str(reply or ""))
+            if not match:
+                return None
+            return parse_remote_time(match.group(1))
+        except Exception:
+            return None
+
+    def _compare_remote(self, filename: str, local_size: int,
+                        local_mtime: float,
+                        target_dir: str = REMOTE_ROOT) -> str:
+        """Compare a local file with the remote one of the same name.
+
+        Returns "identical" (same size, and same mtime when a
+        timestamp is available), "different", "absent",
+        "exists_unverified" (the name is listed but its size/mtime
+        could not be read — e.g. SIZE is unsupported — so the content
+        cannot be judged), or "unknown" (neither listing nor SIZE
+        could say anything at all).
+        """
+        remote_size = self._remote_size(filename)
+        if remote_size is None:
+            try:
+                names = self._remote_names(target_dir)
+            except Exception:
+                return "unknown"  # listing failed too; cannot judge
+            return "exists_unverified" if filename in names else "absent"
+        if remote_size != local_size:
+            return "different"
+        # Same size: compare mtime when one is available. The
+        # tolerance depends on the timestamp's precision: MDTM / MLSD
+        # are second-accurate (2 s), LIST "YYYY-MM-DD HH:MM" is
+        # minute-accurate (120 s). A loose tolerance on a precise
+        # clock would skip a file the user changed minutes ago.
+        remote_mtime = self._remote_mtime(filename)
+        tolerance = _MTIME_TOLERANCE_PRECISE_SECONDS
+        if remote_mtime is None:
+            try:
+                for entry in self.list_files(target_dir):
+                    if entry.name == filename:
+                        remote_mtime = parse_remote_time(entry.modified)
+                        if (entry.modified
+                                and re.fullmatch(r"\d{14}",
+                                                 entry.modified.strip())):
+                            tolerance = _MTIME_TOLERANCE_PRECISE_SECONDS
+                        else:
+                            tolerance = _MTIME_TOLERANCE_SECONDS
+                        break
+            except Exception:
+                remote_mtime = None
+        if remote_mtime is None or not local_mtime:
+            # Size match is the best evidence available.
+            return "identical"
+        if abs(remote_mtime - local_mtime) <= tolerance:
+            return "identical"
+        return "different"
+
+    def _skip_verdict(self, filename: str, local_size: int,
+                      local_path: Path,
+                      target_dir: str = REMOTE_ROOT) -> str:
+        """v5 M8: decide what the 'skip' policy does for this file.
+
+        "skip" (remote content is identical, or it exists and its
+        content cannot be judged — the conservative choice against
+        duplicates), "changed" (it exists but differs — the caller
+        uploads it under the rename policy instead of silently
+        dropping the new version), "absent" (nothing there, or
+        nothing could be confirmed — upload normally).
+        """
+        try:
+            local_mtime = Path(local_path).stat().st_mtime
+        except OSError:
+            local_mtime = 0.0
+        verdict = self._compare_remote(filename, local_size, local_mtime,
+                                       target_dir)
+        if verdict in ("identical", "exists_unverified"):
+            return "skip"
+        if verdict == "different":
+            return "changed"
+        return "absent"
+
+    def remote_file_matches(self, local_path: Path, remote_rel: str) -> bool:
+        """True when the remote file exists with the same size and
+        (when a timestamp is available) the same mtime — the check
+        behind S3 incremental skip. False for absent / different /
+        unjudgeable files. Raises only on connection errors."""
+        rel = normalise_remote_rel_path(remote_rel, REMOTE_ROOT)
+        if not rel:
+            return False
+        filename = rel.rsplit("/", 1)[-1]
+        parent_rel = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        target_dir = REMOTE_ROOT + (parent_rel + "/" if parent_rel else "")
+        try:
+            local_stat = Path(local_path).stat()
+        except OSError:
+            return False
+        with self.lock:
+            self.ensure_connected()
+            assert self.ftp is not None
+            self.ftp.cwd(target_dir)
+            return self._compare_remote(
+                filename, local_stat.st_size, local_stat.st_mtime,
+                target_dir) == "identical"
+
+    def _nothing_landed(self, temp_name: str, final_name: str,
+                        remote_dir: str = REMOTE_ROOT) -> bool:
+        """True only when a listing positively shows that neither the
+        final file nor the temp exists on the server — i.e. the failed
+        STOR left nothing behind, so re-sending from zero cannot
+        create a duplicate. Any failure to list (or to tell) returns
+        False: the caller must then stay "待确认". This is what makes
+        the engine's upload retry (S2) reachable at all — without it,
+        every STOR error would become TransferOutcomeUncertain and
+        no upload could ever be retried."""
+        try:
+            names = self._remote_names(remote_dir)
+        except Exception:
+            return False
+        return temp_name not in names and final_name not in names
+
     def _confirm_upload_after_error(self, temp_name: str, final_name: str,
                                     expected_size: int, original_error: Exception,
-                                    remote_dir: str = REMOTE_ROOT) -> bool:
+                                    remote_dir: str = REMOTE_ROOT,
+                                    since_epoch: float = 0) -> bool:
+        """v5 C5: after a STOR error, decide whether the file actually
+        landed — WITHOUT trusting size alone.
+
+        True only when BOTH hold: the final file has the expected
+        size AND the temp file is gone (i.e. the rename really
+        happened). A same-size foreign file can no longer be mistaken
+        for ours while our temp is still sitting there. When an MDTM
+        timestamp is available it must also be no older than this
+        upload's start (``since_epoch``). Anything else returns False
+        and the caller reports TransferOutcomeUncertain.
+        """
         debug_log(f"上传响应异常，开始核对服务端文件: final={final_name}, temp={temp_name}; 原始异常={original_error!r}")
         try:
             self.close()
             self.connect()
             assert self.ftp is not None
             self.ftp.cwd(remote_dir)
-            if self._remote_size(final_name) == expected_size:
-                # Size-only confirmation: a same-size foreign file could
-                # theoretically match, but the pre-rename re-check in
-                # upload() already prevents overwriting one, so a match
-                # here means our file (or its rename) landed.
+            final_size = self._remote_size(final_name)
+            temp_size = self._remote_size(temp_name)
+            if final_size == expected_size and temp_size is None:
+                if since_epoch:
+                    mtime = self._remote_mtime(final_name)
+                    if mtime is not None and mtime < since_epoch - 2:
+                        debug_log("核对：同名文件的时间戳早于本次上传，拒绝认领")
+                        return False
                 return True
-            if self._remote_size(temp_name) == expected_size:
-                if self._remote_size(final_name) is not None:
-                    debug_log("核对时发现同名文件已存在，拒绝覆盖")
-                    return False
+            if temp_size == expected_size and final_size is None:
                 self.ftp.rename(temp_name, final_name)
-                if self._remote_size(final_name) == expected_size:
+                if (self._remote_size(final_name) == expected_size
+                        and self._remote_size(temp_name) is None):
                     return True
         except Exception as verify_exc:
             debug_log(f"上传异常后的服务端核对也失败: {verify_exc!r}")
@@ -511,13 +753,20 @@ class FTPConnection:
 
     def _delete_temp_if_safe(self, temp_name: str, expected_size: int,
                              remote_dir: str = REMOTE_ROOT) -> None:
+        """Delete a temp file that is known to be unusable (cancelled /
+        failed transfer). v5 audit §2.11: when SIZE is unsupported
+        (temp_size is None) the old code never deleted anything, so
+        every failed upload left a temp on the phone. All callers only
+        invoke this for temps that must not be kept, so delete it
+        even when its size cannot be read.
+        """
         try:
             assert self.ftp is not None
             self.ftp.cwd(remote_dir)
             temp_size = self._remote_size(temp_name)
-            if temp_size is not None and temp_size != expected_size:
+            if temp_size is None or temp_size != expected_size:
                 self.ftp.delete(temp_name)
-                debug_log(f"已清理不完整临时文件: {temp_name}")
+                debug_log(f"已清理临时文件: {temp_name}")
         except Exception as cleanup_exc:
             debug_log(f"临时文件清理跳过/失败: {cleanup_exc!r}")
 
@@ -550,7 +799,9 @@ class FTPConnection:
     def upload(self, local_path: Path, progress_callback,
                cancel_event=None, remote_name: Optional[str] = None,
                conflict_policy: str = "rename", resume_from: int = 0,
-               is_paused=None) -> str:
+               is_paused=None, task_id: str = "",
+               rate_limiter: Optional[TokenBucket] = None,
+               force_restart: bool = False) -> str:
         """Upload once via a temp file + rename. Returns the final remote
         name as a '/'-separated path relative to REMOTE_ROOT (str).
 
@@ -558,24 +809,39 @@ class FTPConnection:
         the parent directories are created first. ``conflict_policy``:
         "rename" (default, auto-rename on collision), "overwrite"
         (replace the existing file), "skip" (raise TransferSkipped
-        without sending any data when the file already exists).
+        without sending any data when the remote file is identical —
+        v5 M8 compares size and, when available, mtime; a same-name
+        file with different content is uploaded under a new name
+        instead of being silently dropped).
 
         v4 resume: ``resume_from`` > 0 appends to the existing temp
         file — but only when the server temp exists with exactly that
         size (REST + STOR with rest=resume_from). A missing temp or a
         size mismatch deletes the temp and restarts from 0; a server
         that rejects REST also restarts from 0 once. The temp name is
-        deterministic per (device, remote, local) so a resumed upload
-        finds the SAME temp file (v3 used a random uuid each call).
+        deterministic per (device, remote, local, task) so a resumed
+        upload finds the SAME temp file (v3 used a random uuid each
+        call) and two concurrent uploads of the same file never share
+        one (v5 audit §2.1 — ``task_id`` keeps them apart).
         ``is_paused`` is an optional callable returning True when the
         cancel was a pause: the temp file is then KEPT for resume
-        instead of being deleted.
+        instead of being deleted. ``force_restart`` (v5 §2.1) deletes
+        any stale temp first: the engine sets it when the local file
+        changed since the task was enqueued. ``rate_limiter`` (v5 M10)
+        throttles the data flow; ``self.rate_limiter`` is the fallback.
+
+        v5 C2: before the rename, the temp file's size is verified
+        (SIZE); a mismatch means the server silently ignored REST and
+        the temp holds only a tail — the temp is deleted and nothing
+        is renamed. When SIZE is unsupported the upload still
+        completes but ``self.last_upload_verified`` stays False.
 
         Raises TransferCancelled / TransferSkipped /
         TransferOutcomeUncertain / OSError / ftplib errors.
         Never returns a tuple.
         """
         from .utils import format_size
+        self.last_upload_verified = True
         local_path = Path(local_path)
         rel = normalise_remote_rel_path(remote_name or local_path.name, REMOTE_ROOT)
         if not rel:
@@ -596,9 +862,20 @@ class FTPConnection:
                 if remote_dir_rel:
                     self.ensure_remote_dir(remote_dir_rel)
                 self.ftp.cwd(target_dir)
-                if policy == "skip" and self._remote_size(filename) is not None:
-                    raise TransferSkipped(
-                        f"远程已存在同名文件，已跳过：{rel}", final_name=rel)
+                size = local_path.stat().st_size
+                if policy == "skip":
+                    # v5 M8: skip only when the remote content is
+                    # identical; a changed file is uploaded under a
+                    # new name (policy falls through to rename).
+                    verdict = self._skip_verdict(filename, size, local_path,
+                                                 target_dir)
+                    if verdict == "skip":
+                        raise TransferSkipped(
+                            f"远程已有相同文件，已跳过：{rel}", final_name=rel,
+                            unchanged=True)
+                    if verdict == "changed":
+                        debug_log(f"跳过策略：远程文件内容已变，改按重命名上传: {rel}")
+                        policy = "rename"
                 if policy == "overwrite":
                     final_name = filename
                 else:
@@ -608,14 +885,21 @@ class FTPConnection:
                         names = None
                     final_name = self.unique_remote_name(filename, names, target_dir)
                 final_rel = f"{remote_dir_rel}/{final_name}" if remote_dir_rel else final_name
-                # v4: deterministic temp name per (device, remote,
-                # local) — stable across retries of the same task, so
-                # a resumed upload finds the SAME temp file.
-                temp_key = uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"{self.device.id}|{final_rel}|{local_path}").hex[:8]
+                # v5 §2.1: the temp key includes the task id, so two
+                # concurrent uploads of the same file (same device,
+                # remote, local) never share one temp. Direct callers
+                # without a task id keep the v4 key.
+                key_src = (f"{self.device.id}|{final_rel}|{local_path}|{task_id}"
+                           if task_id else
+                           f"{self.device.id}|{final_rel}|{local_path}")
+                temp_key = uuid.uuid5(uuid.NAMESPACE_URL, key_src).hex[:8]
                 temp_name = f"{final_name}.{temp_key}{TEMP_SUFFIX}"
-                size = local_path.stat().st_size
+                if force_restart:
+                    # v5 §2.1: the local file changed since enqueue —
+                    # the server temp holds stale bytes; drop it.
+                    debug_log(f"上传强制从零开始（本地文件已变），删除旧临时文件: {temp_name}")
+                    self._delete_temp_unconditional(temp_name, target_dir)
+                    resume_from = 0
                 old_timeout = self.ftp.timeout
                 ftp_snapshot = self.ftp
                 # v4 resume: append only when the server temp exists
@@ -638,10 +922,13 @@ class FTPConnection:
                     if resume_offset >= size:
                         resume_offset = size
             sent = resume_offset
+            stor_started = time.time()
             debug_log(f"开始上传: {local_path.name} -> {self.device.host}:{REMOTE_ROOT}{final_rel} "
                       f"(临时名: {temp_name}; 大小: {format_size(size)}; 策略: {policy})")
 
             # -- data transfer (NOT holding the lock, audit #2) ---------
+            limiter = rate_limiter if rate_limiter is not None else self.rate_limiter
+
             def do_stor():
                 nonlocal sent
                 assert ftp_snapshot is not None
@@ -654,6 +941,8 @@ class FTPConnection:
                         nonlocal sent
                         if cancel_event and cancel_event.is_set():
                             raise TransferCancelled("用户取消")
+                        if limiter is not None:
+                            limiter.wait(len(data))
                         sent += len(data)
                         progress_callback(sent, size)
                     ftp_snapshot.storbinary(f"STOR {temp_name}", fp,
@@ -669,11 +958,15 @@ class FTPConnection:
             def _cleanup_temp_after_cancel() -> None:
                 # v4: a pause KEEPS the temp file so the upload can be
                 # resumed; a real cancel deletes it (v3 behaviour).
+                # v5: the delete is unconditional — a cancelled upload
+                # must not leave its temp behind even when the temp
+                # already holds the full file (e.g. cancelled during
+                # the commit, after STOR finished).
                 if _paused_now():
                     debug_log(f"上传已暂停，保留临时文件以便续传: {temp_name}")
                     return
                 if self._reset_after_cancel():
-                    self._delete_temp_if_safe(temp_name, size, target_dir)
+                    self._delete_temp_unconditional(temp_name, target_dir)
 
             def _stor_once(offset: int) -> None:
                 """One STOR attempt starting at ``offset`` (pasv retry
@@ -713,8 +1006,17 @@ class FTPConnection:
                     raise TransferCancelled("用户取消") from exc
                 debug_log(f"上传或提交收到异常响应: {exc!r}")
                 if self._confirm_upload_after_error(temp_name, final_name, size,
-                                                    exc, target_dir):
+                                                    exc, target_dir,
+                                                    since_epoch=stor_started):
                     return final_rel
+                if is_transient_transfer_error(exc) and self._nothing_landed(
+                        temp_name, final_name, target_dir):
+                    # The STOR failed transiently AND the server holds
+                    # nothing of ours: re-raise the original error so
+                    # the engine can retry it from zero (S2). Anything
+                    # else stays "待确认" — never re-send blindly.
+                    debug_log("上传瞬态失败且服务端无残留，交由引擎重试")
+                    raise exc
                 # _confirm reconnected (or failed to); clean up if possible.
                 try:
                     self._delete_temp_if_safe(temp_name, size, target_dir)
@@ -732,41 +1034,123 @@ class FTPConnection:
                     pass
 
             # -- commit (locked, short): re-check before rename (#1) ---
-            with self.lock:
-                if self.ftp is not ftp_snapshot:
-                    # The connection was replaced mid-transfer (abort /
-                    # reconnect); the temp file belongs to the old one.
-                    raise TransferOutcomeUncertain(
-                        "上传过程中连接被重置，未确认提交结果。",
-                        final_name=final_rel)
-                assert self.ftp is not None
-                self.ftp.cwd(target_dir)
-                if policy == "overwrite":
-                    if self._remote_size(final_name) is not None:
+            # v5 §2.1: a cancel/pause landing exactly here must not
+            # leave a temp behind, and a rename that already happened
+            # must not be reported as "paused" (the resume would
+            # upload a duplicate under a new name).
+            backup_name = None
+            try:
+                with self.lock:
+                    if self.ftp is not ftp_snapshot:
+                        # The connection was replaced mid-transfer (abort /
+                        # reconnect); the temp file belongs to the old one.
+                        raise TransferOutcomeUncertain(
+                            "上传过程中连接被重置，未确认提交结果。",
+                            final_name=final_rel)
+                    assert self.ftp is not None
+                    self.ftp.cwd(target_dir)
+                    if cancel_event is not None and cancel_event.is_set():
+                        # Rename has NOT happened yet: safe to pause /
+                        # cancel; the temp is cleaned up below.
+                        raise TransferCancelled("用户取消")
+                    # v5 C2: verify the TEMP size BEFORE the rename. A
+                    # server that silently ignored REST leaves a temp
+                    # holding only the tail bytes; renaming it would
+                    # leave a truncated "finished" file on the phone.
+                    temp_size = self._remote_size(temp_name)
+                    if temp_size is not None and temp_size != size:
+                        self._delete_temp_unconditional(temp_name, target_dir)
+                        raise IOError(
+                            f"提交前大小核验不一致：临时文件期望 {size}，"
+                            f"实际 {temp_size}，已取消提交、删除临时文件")
+                    if temp_size is None:
+                        # SIZE unsupported: cannot verify this upload.
+                        self.last_upload_verified = False
+                        debug_log("服务器不支持 SIZE，本次上传无法核验大小")
+                    backup_name = None
+                    if policy == "overwrite":
+                        if self._remote_size(final_name) is not None:
+                            # v5 §2.11: atomic-ish overwrite — move the
+                            # old file aside first, put the temp in
+                            # place, then delete the backup. A failure
+                            # mid-way restores the old file instead of
+                            # losing it (the old code deleted first).
+                            backup_name = (f"{final_name}.old-"
+                                           f"{uuid.uuid4().hex[:8]}")
+                            self.ftp.rename(final_name, backup_name)
+                    elif self._remote_size(final_name) is not None:
+                        # Taken between the listing and the rename: pick a
+                        # fresh unique name instead of overwriting (#1).
+                        final_name = self.unique_remote_name(filename, None, target_dir)
+                        final_rel = f"{remote_dir_rel}/{final_name}" if remote_dir_rel else final_name
+                        debug_log(f"提交前发现同名文件，改用新名称: {final_rel}")
+                    if cancel_event is not None and cancel_event.is_set():
+                        # Second check: the re-checks above do FTP I/O,
+                        # so a cancel may have landed while they ran.
+                        # The old file (if any) is still only moved
+                        # aside under backup_name — restored below.
+                        raise TransferCancelled("用户取消")
+                    try:
+                        self.ftp.rename(temp_name, final_name)
+                    except Exception:
+                        if backup_name is not None:
+                            try:
+                                self.ftp.rename(backup_name, final_name)
+                                debug_log("提交失败，已把旧文件恢复原位")
+                            except Exception:
+                                pass
+                        raise
+                    final_size = self._remote_size(final_name)
+                    if final_size is not None and final_size != size:
+                        # The rename already happened; try to put the
+                        # old file back for the overwrite case.
+                        if backup_name is not None:
+                            try:
+                                self.ftp.delete(final_name)
+                                self.ftp.rename(backup_name, final_name)
+                            except Exception:
+                                pass
+                            backup_name = None
+                        raise IOError(f"提交后大小核验不一致：期望 {size}，实际 {final_size}")
+                    if final_size is None:
+                        self.last_upload_verified = False
+                    else:
+                        self.last_upload_verified = True
+                    if backup_name is not None:
                         try:
-                            self.ftp.delete(final_name)
-                        except Exception as exc:
-                            debug_log(f"覆盖前删除旧文件失败: {exc!r}")
-                elif self._remote_size(final_name) is not None:
-                    # Taken between the listing and the rename: pick a
-                    # fresh unique name instead of overwriting (#1).
-                    final_name = self.unique_remote_name(filename, None, target_dir)
-                    final_rel = f"{remote_dir_rel}/{final_name}" if remote_dir_rel else final_name
-                    debug_log(f"提交前发现同名文件，改用新名称: {final_rel}")
-                self.ftp.rename(temp_name, final_name)
-                final_size = self._remote_size(final_name)
-                if final_size is not None and final_size != size:
-                    raise IOError(f"提交后大小核验不一致：期望 {size}，实际 {final_size}")
-                self._touch()
-                debug_log(f"上传完成并重命名成功: {final_rel}")
-                return final_rel
+                            self.ftp.delete(backup_name)
+                        except Exception:
+                            debug_log(f"旧文件备份删除失败（可忽略）: {backup_name}")
+                    self._touch()
+                    debug_log(f"上传完成并重命名成功: {final_rel}")
+                    return final_rel
+            except TransferCancelled:
+                # Commit-phase cancel/pause before any rename: clean
+                # the temp (unless this is a pause, which keeps it).
+                # If the old file was already moved aside for an
+                # overwrite, put it back first.
+                if backup_name is not None:
+                    try:
+                        assert self.ftp is not None
+                        self.ftp.rename(backup_name, final_name)
+                        debug_log("提交取消，已把旧文件恢复原位")
+                    except Exception:
+                        pass
+                if not _paused_now():
+                    if self._reset_after_cancel():
+                        # v5: unconditional — a real cancel must not
+                        # leave the temp behind even when it already
+                        # holds the full file (cancelled in commit).
+                        self._delete_temp_unconditional(temp_name, target_dir)
+                raise
         finally:
             self.transfer_active.clear()
             self._transfer_owner = None
 
     def download(self, remote_name: str, local_path: Path, progress_callback,
                  remote_size: int = 0, cancel_event=None,
-                 resume_from: int = 0, is_paused=None) -> Path:
+                 resume_from: int = 0, is_paused=None,
+                 rate_limiter: Optional[TokenBucket] = None) -> Path:
         """Download with resume from the temp file.
 
         ``resume_from`` is the offset the caller (engine) believes
@@ -775,11 +1159,24 @@ class FTPConnection:
         ``is_paused`` is an optional callable returning True when the
         cancel was a pause: the temp file is then KEPT (v4) instead of
         being deleted, so a later resume continues from it.
+        ``rate_limiter`` (v5 M10) throttles the data flow;
+        ``self.rate_limiter`` is the fallback.
+
+        v5 C3: when resuming (``resume_from`` > 0) with an unknown
+        remote size (``remote_size`` == 0), the size is probed with
+        SIZE first; if it cannot be read, the temp is deleted and the
+        download restarts from zero — a server that silently ignores
+        REST must never append a full copy onto a stale prefix.
+        v5 §2.9: a size mismatch deletes the temp and retries once
+        from zero instead of leaving a dirty temp for the next run.
+        ``self.last_download_verified`` is True only when the remote
+        size was known and matched.
         """
         rel = normalise_remote_rel_path(remote_name, REMOTE_ROOT)
         if not rel:
             raise ValueError("远程文件名无效")
         local_path = Path(local_path)
+        self.last_download_verified = True
         try:
             local_path.parent.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -823,6 +1220,24 @@ class FTPConnection:
                 self.ftp.cwd(REMOTE_ROOT)
                 old_timeout = self.ftp.timeout
                 ftp_snapshot = self.ftp
+                # v5 C3: resuming onto an existing temp with an unknown
+                # remote size — probe SIZE once; if the size cannot be
+                # read, drop the temp and start from zero (never append
+                # onto a stale prefix when the server may ignore REST).
+                # The temp file's actual size is authoritative here,
+                # not the caller's resume_from hint.
+                temp_size_now = (temp_path.stat().st_size
+                                 if temp_path.exists() else 0)
+                if temp_size_now > 0 and not remote_size:
+                    probed = self._remote_size(rel)
+                    if probed is not None:
+                        remote_size = probed
+                        debug_log(f"下载续传：SIZE 探得远程大小 {probed}: {rel}")
+                    else:
+                        debug_log("下载续传：远程大小未知且 SIZE 不支持，"
+                                  "删除临时文件后从零下载")
+                        temp_path.unlink(missing_ok=True)
+                        resume_from = 0
             received = 0
             for attempt in (1, 2):
                 resume_from = temp_path.stat().st_size if temp_path.exists() else 0
@@ -837,11 +1252,15 @@ class FTPConnection:
                         assert ftp_snapshot is not None
                         ftp_snapshot.timeout = TRANSFER_TIMEOUT
                         ftp_snapshot.voidcmd("TYPE I")
+                        limiter = (rate_limiter if rate_limiter is not None
+                                   else self.rate_limiter)
                         with temp_path.open("ab" if resume_from else "wb") as fp:
                             def callback(data):
                                 nonlocal received
                                 if cancel_event and cancel_event.is_set():
                                     raise TransferCancelled("用户取消")
+                                if limiter is not None:
+                                    limiter.wait(len(data))
                                 fp.write(data)
                                 received += len(data)
                                 progress_callback(received, remote_size)
@@ -893,8 +1312,19 @@ class FTPConnection:
                             continue
                         raise IOError("服务器忽略续传且从零重试仍不一致")
                     if received != remote_size:
+                        # v5 §2.9: a size mismatch leaves a dirty temp
+                        # behind; delete it and retry once from zero
+                        # instead of letting the next run resume from
+                        # bytes that may no longer match the server.
+                        debug_log(f"下载大小核验不一致：期望 {remote_size}，"
+                                  f"实际 {received}，删除临时文件后重试")
+                        temp_path.unlink(missing_ok=True)
+                        if attempt == 1:
+                            continue
                         raise IOError(f"下载大小核验不一致：期望 {remote_size}，实际 {received}")
+                    self.last_download_verified = True
                 else:
+                    self.last_download_verified = False
                     debug_log("远程大小未知（0），本次下载无法按大小核验")
                 break
             else:

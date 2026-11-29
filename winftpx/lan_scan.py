@@ -55,7 +55,13 @@ def _host_key(host: str):
 def _probe_host(host: str, ports, timeout: float,
                 stop_event: "threading.Event | None") -> "FoundServer | None":
     """Try each port in order; return a FoundServer only on a "220"
-    FTP greeting. Every socket is closed, success or failure."""
+    FTP greeting. Every socket is closed, success or failure.
+
+    v5 audit §5: a silent port used to end the probe for that host
+    (``return None``) without trying the next port — a host answering
+    nothing on 2121 but serving FTP on 21 was missed. Every
+    non-220 outcome now falls through to the next port.
+    """
     for port in ports:
         if stop_event is not None and stop_event.is_set():
             return None
@@ -66,15 +72,15 @@ def _probe_host(host: str, ports, timeout: float,
             try:
                 raw = sock.recv(1024)
             except (socket.timeout, OSError):
-                return None
+                continue  # silent port: try the next one
             if not raw:
-                return None
+                continue  # connected but said nothing: try next port
             banner = raw.decode("utf-8", errors="replace").strip()
             # Multi-line greetings start with "220-" and single-line
             # ones with "220 "; both are FTP servers.
             if banner.startswith("220"):
                 return FoundServer(host=host, port=int(port), banner=banner)
-            return None
+            continue  # answered, but not FTP: try the next port
         except (OSError, ValueError):
             continue
         finally:
@@ -87,13 +93,18 @@ def _probe_host(host: str, ports, timeout: float,
 
 def scan_lan_ftp(prefix: str = DEFAULT_PREFIX, ports=(2121, 21),
                  timeout: float = 0.5, max_workers: int = 64,
-                 on_found=None, stop_event: "threading.Event | None" = None) \
+                 on_found=None, stop_event: "threading.Event | None" = None,
+                 on_progress=None) \
         -> list:
     """Scan ``prefix`` + 1 .. 255 for FTP servers.
 
     ``ports`` are tried in order per host. ``on_found(server)`` is
     invoked as soon as each server is confirmed (from a worker
     thread — it must be thread-safe and must not touch UI state).
+    ``on_progress(done, total)`` (v5 M4) is invoked after every host
+    finishes probing, with ``total`` == 255 — the UI no longer has to
+    estimate progress from elapsed time. Both callbacks run on worker
+    threads; the UI must only post them onward.
     ``stop_event`` (threading.Event) aborts the scan early.
     Returns the confirmed servers sorted by host IP numeric order.
     """
@@ -106,11 +117,28 @@ def scan_lan_ftp(prefix: str = DEFAULT_PREFIX, ports=(2121, 21),
     found: list = []
     found_lock = threading.Lock()
     hosts = [f"{prefix}{i}" for i in range(1, 256)]
+    total = len(hosts)
+    done = 0
+    done_lock = threading.Lock()
+
+    def _report_progress():
+        if on_progress is None:
+            return
+        with done_lock:
+            current = done
+        try:
+            on_progress(current, total)
+        except Exception as exc:
+            debug_log(f"LAN 扫描 on_progress 回调异常: {exc!r}")
 
     def probe(host: str):
+        nonlocal done
         if stop_event is not None and stop_event.is_set():
             return None
         server = _probe_host(host, ports, timeout, stop_event)
+        with done_lock:
+            done += 1
+        _report_progress()
         if server is not None:
             with found_lock:
                 found.append(server)

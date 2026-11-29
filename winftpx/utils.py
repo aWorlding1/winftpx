@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import datetime
+import errno
 import ftplib
 import math
 import re
 import socket
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple, Union
 
-from .models import TransferOutcomeUncertain
+from .models import TransferCancelled, TransferOutcomeUncertain
 
 TEMP_SUFFIX = ".uploading"
 
@@ -107,10 +108,126 @@ def format_remote_time(value: str) -> str:
 
 
 def is_transient_transfer_error(exc: BaseException) -> bool:
-    return isinstance(exc, (
+    if isinstance(exc, (
         socket.timeout, TimeoutError, ConnectionError, ConnectionResetError,
         ConnectionAbortedError, BrokenPipeError, EOFError, ftplib.error_temp,
-    ))
+    )):
+        return True
+    # v5 audit §2.10: EHOSTUNREACH / ENETUNREACH / EHOSTDOWN arrive as
+    # bare OSError (not ConnectionError subclasses) when the phone's
+    # Wi-Fi drops or the network changes; they are transient too.
+    if isinstance(exc, OSError) and exc.errno in (
+            errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN,
+            errno.ECONNABORTED, errno.ETIMEDOUT):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- v5: filenames
+# Windows-illegal filename characters. "/" and "\" are path separators,
+# never part of a single filename component.
+_ILLEGAL_FILENAME_CHARS = set(':?*"<>|/\\')
+
+
+def sanitise_filename(name: str) -> str:
+    """Make one filename component safe to write on Windows (v5 M3).
+
+    Illegal characters (``: ? * " < > |`` plus ``/`` ``\\`` and control
+    characters) and trailing dots / spaces each become ``_``. Never
+    returns "" (an empty or all-illegal name becomes "_").
+    """
+    out = []
+    for ch in str(name or ""):
+        if ch in _ILLEGAL_FILENAME_CHARS or ord(ch) < 0x20:
+            out.append("_")
+        else:
+            out.append(ch)
+    name = "".join(out)
+    # Trailing dots / spaces are illegal on Windows too.
+    cut = len(name)
+    while cut > 0 and name[cut - 1] in ". ":
+        cut -= 1
+    name = name[:cut] + "_" * (len(name) - cut)
+    return name or "_"
+
+
+def sanitise_rel_path(rel: str) -> str:
+    """Sanitise every '/'-separated component of a relative path."""
+    return "/".join(sanitise_filename(part)
+                    for part in str(rel or "").replace("\\", "/").split("/")
+                    if part not in ("", "."))
+
+
+def parse_remote_time(value: str) -> Optional[float]:
+    """Parse a remote timestamp to epoch seconds, or None.
+
+    MLSD "modify" is "YYYYMMDDHHMMSS" (UTC per RFC 3659); the LIST
+    parser already normalised its output to local "YYYY-MM-DD HH:MM".
+    """
+    s = str(value or "").strip()
+    try:
+        if re.fullmatch(r"\d{14}", s):
+            dt = datetime.datetime.strptime(s, "%Y%m%d%H%M%S")
+            return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?", s):
+            dt = datetime.datetime.strptime(s[:16], "%Y-%m-%d %H:%M")
+            return dt.timestamp()  # local time, like the LIST parser
+    except Exception:
+        return None
+    return None
+
+
+# ---------------------------------------------------------------- v5: error classification
+def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
+    """Map a failure to (category, actionable hint) for the UI (v5 S6).
+
+    Categories: "空间不足" / "权限" / "断线" / "超时" / "认证失败" /
+    "未知". Accepts an exception or a plain error string (the UI only
+    keeps the text). Matching is heuristic — the server's raw text is
+    always kept in task.error for the details dialog.
+    """
+    if isinstance(exc, str):
+        text = exc
+        err_no = None
+        is_uncertain = False
+    else:
+        text = full_error_text(exc)
+        err_no = getattr(exc, "errno", None)
+        is_uncertain = isinstance(exc, TransferOutcomeUncertain)
+    low = text.lower()
+    if not isinstance(exc, str) and isinstance(exc, TransferCancelled):
+        return ("未知", "任务已取消。")
+    if is_uncertain:
+        return ("未知", "服务器没有确认结果，请刷新远程列表核对后再决定是否重试。")
+    if ("530" in low or "531" in low or "login incorrect" in low
+            or "logon failure" in low or "authentication failed" in low
+            or "530 " in text or "账号密码" in text or "用户名或密码" in text):
+        return ("认证失败", "请检查设备里填的 FTP 账号密码是否正确。")
+    if ("552" in low or "no space" in low or "disk full" in low
+            or "空间不足" in text or "存储空间不足" in text
+            or "quota exceeded" in low or err_no == errno.ENOSPC):
+        return ("空间不足", "手机存储可能满了，请清理手机空间后重试。")
+    if ("permission denied" in low or "permission" in low
+            or "access denied" in low or "550 permission" in low
+            or "553" in low or "不允许" in text or "没有权限" in text
+            or err_no in (errno.EACCES, errno.EPERM)):
+        return ("权限", "请检查手机 FTP 的读写权限，或换一个有权限的目录。")
+    if ("timed out" in low or "timeout" in low or "超时" in text
+            or err_no == errno.ETIMEDOUT
+            or (not isinstance(exc, str)
+                and isinstance(exc, (socket.timeout, TimeoutError)))):
+        return ("超时", "网络较慢或手机休眠了，请重试，或检查 Wi-Fi 是否稳定。")
+    if ("connection" in low or "连接" in text or "reset by peer" in low
+            or "broken pipe" in low or "eof" in low
+            or (not isinstance(exc, str)
+                and isinstance(exc, (ConnectionError, EOFError)))
+            or err_no in (errno.EHOSTUNREACH, errno.ENETUNREACH,
+                          errno.EHOSTDOWN, errno.ECONNABORTED,
+                          errno.ECONNRESET)):
+        return ("断线", "请检查手机 FTP 是否开启、Wi-Fi 是否还连着。")
+    if "本地文件已不存在" in text or isinstance(exc, FileNotFoundError):
+        return ("未知", "本地文件已不存在或无法读取，请重新添加。")
+    return ("未知", "请查看完整错误，或重试一次；仍失败请把完整错误发回来。")
 
 
 def _truncate(text: str, limit: int) -> str:

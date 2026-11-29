@@ -23,9 +23,27 @@ v4 changes:
   rows keep their transferred bytes as the resume offset.
 - Remote rename via the engine (result via on_remote_operation).
 - Each device remembers its last remote directory.
+
+v5 changes:
+- Pausing a running task no longer turns the row into "失败":
+  _on_task_finished has a paused branch (copied from Qt),
+  aggregation treats "已暂停" as non-terminal, and progress ticks
+  never flip a paused row back to "uploading".
+- Batch queue removal asks for confirmation first.
+- Refresh while a transfer owns the connection is refused politely
+  ("busy" is never treated as offline, never kicks a subdirectory).
+- Remote selections survive refresh (restored by file name).
+- Device dialog has username/password (masked); queue is persisted
+  to disk and restored on startup; LAN scan uses the core's real
+  on_progress callback (no more time estimate); remote list failures
+  show "加载失败，点我重试" instead of pretending the folder is
+  empty; one-click retry-all for failed tasks; devices show last-seen
+  time and go grey when offline; global speed limit + retry settings.
 """
 from __future__ import annotations
 
+import datetime
+import inspect
 import os
 import queue
 import re
@@ -51,6 +69,10 @@ try:  # v4: LAN scan lives in core; fall back gracefully if it is absent.
 except Exception:  # pragma: no cover - core not yet landed
     default_prefix_for_local_ip = None
     scan_lan_ftp = None
+try:  # v5: failure classification lives in core utils; may not exist yet.
+    from ..utils import classify_error
+except Exception:  # pragma: no cover - core not yet landed
+    classify_error = None
 from ..utils import (
     compact_error, display_error, format_eta, format_size, format_speed,
     get_file_type, format_remote_time, format_percent, normalise_path_key,
@@ -235,6 +257,35 @@ class TkApp:
         self.engine.on_task_progress = self._on_task_progress
         self.engine.on_task_finished = self._on_task_finished
         self.engine.on_remote_operation = self._on_remote_operation
+        # v5 M10: apply the persisted speed limit (0 = unlimited).
+        try:
+            limit = int(config_manager.settings.get("speed_limit_kbps") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        set_limit = getattr(self.engine, "set_speed_limit", None)
+        if callable(set_limit) and limit > 0:
+            try:
+                set_limit(max(0, limit))
+            except Exception as exc:
+                debug_log(f"应用限速失败: {exc!r}")
+        # v5 S7: apply the persisted retry policy (same mapping as
+        # the settings dialog: retries 0–4 -> total attempts 1–5,
+        # backoff milliseconds -> seconds).
+        try:
+            _retries = max(0, min(4, int(
+                config_manager.settings.get("retry_max_attempts", 2))))
+            _backoff = max(100, min(10000, int(
+                config_manager.settings.get("retry_backoff_ms", 500))))
+        except (TypeError, ValueError):
+            _retries, _backoff = 2, 500
+        set_retry = getattr(self.engine, "set_retry_settings", None)
+        if callable(set_retry):
+            try:
+                set_retry(download_attempts=_retries + 1,
+                          upload_attempts=_retries + 1,
+                          base_seconds=_backoff / 1000.0)
+            except Exception as exc:
+                debug_log(f"应用重试设置失败: {exc!r}")
 
         self.device_status: Dict[str, str] = {}
         self.device_vars: Dict[str, tk.BooleanVar] = {}
@@ -254,12 +305,20 @@ class TkApp:
         self._remote_sort_reverse = False
         self._remote_refresh_after = None
         self._last_click: Dict[str, tuple] = {}
+        self._click_toggled: Dict[tuple, bool] = {}
+        self._probing: set = set()
+        self._remote_load_error: str = ""
+        self._remote_sort_key = config_manager.settings.get("remote_sort_key") or None
+        self._remote_sort_reverse = bool(
+            config_manager.settings.get("remote_sort_reverse", False))
         self._device_dialog_win = None
         self._lan_scan_win = None
         self._lan_scan_stop: Optional[threading.Event] = None
+        self._lan_scan_cancelled = False
         self._lan_scan_state: dict = {"running": False, "found": 0,
-                                      "scanned": 0, "started_at": 0.0,
-                                      "prefix": "", "seen": set()}
+                                      "scanned": 0, "prefix": "", "seen": set(),
+                                      "new_devices": [], "dirty": False}
+        self._scan_progress_cached: Optional[bool] = None
         self._settings_win = None
         self._history_win = None
         self._history_tree = None
@@ -281,7 +340,9 @@ class TkApp:
         LOCAL_ROOT.mkdir(parents=True, exist_ok=True)
         self._setup_style()
         self._build_ui()
+        self._restore_column_widths()
         self._rebuild_device_rows()
+        self._restore_queue_from_disk()
         self._update_summary()
         self._update_empty_states()
         if config_manager.load_warning:
@@ -323,6 +384,142 @@ class TkApp:
             self.config_manager.save(self.devices)
         except Exception as exc:
             debug_log(f"配置保存失败: {exc!r}")
+        self._save_queue_now()
+
+    def _save_queue_now(self):
+        """v5 M2: persist pending + paused tasks (engine hook).
+
+        No-op when the core has not landed the hook yet; the queue
+        simply is not persisted until then.
+        """
+        save = getattr(self.engine, "save_queue_to_disk", None)
+        if not callable(save):
+            return
+        try:
+            save()
+        except Exception as exc:
+            debug_log(f"队列落盘失败: {exc!r}")
+
+    def _restore_queue_from_disk(self):
+        """v5 M2: rebuild the queue rows from tasks the engine restored.
+
+        The engine restores pending + paused tasks (with resume
+        offsets); files whose local copy is gone come back marked
+        "attention" with error "本地文件已不存在".
+        """
+        load = getattr(self.engine, "load_queue_from_disk", None)
+        if not callable(load):
+            return
+        try:
+            restored, missing = load()
+        except Exception as exc:
+            debug_log(f"队列恢复失败: {exc!r}")
+            return
+        tasks = getattr(self.engine, "tasks", {}) or {}
+        groups: Dict[str, list] = {}
+        for task in tasks.values():
+            if getattr(task, "direction", "") != "upload":
+                continue
+            fid = getattr(task, "local_file_id", None)
+            if not fid:
+                continue
+            # Idempotent: a second restore must not duplicate rows
+            # for tasks that are already in the queue.
+            if any(x.id == fid for x in self.local_files):
+                continue
+            groups.setdefault(fid, []).append(task)
+        for fid, ts in groups.items():
+            first = ts[0]
+            item = LocalFileItem(id=fid, path=first.local_path,
+                                 size=first.size, checked=True)
+            # The engine stores the full remote path; show the path
+            # relative to the remote root (folder structure preserved).
+            remote_rel = ""
+            if first.remote_path.startswith(REMOTE_ROOT):
+                remote_rel = first.remote_path[len(REMOTE_ROOT):]
+            item.remote_rel_path = (
+                getattr(first, "remote_rel_path", "") or remote_rel
+                or Path(first.local_path).name)
+            item.task_ids = [t.task_id for t in ts]
+            item.transferred = max(getattr(t, "transferred", 0) for t in ts)
+            for t in ts:
+                item.device_results[t.device_id] = t.status
+            if any(getattr(t, "error", "") == "本地文件已不存在"
+                   or getattr(t, "status", "") == "attention" for t in ts):
+                item.status = "attention"
+                # Keep the engine's own reason ("本地文件已不存在" or
+                # "设备不存在"), not a hardcoded guess.
+                item.error = next(
+                    (t.error for t in ts if getattr(t, "error", "")),
+                    "本地文件已不存在")
+            elif any(getattr(t, "paused", False) or t.status == "已暂停" for t in ts):
+                item.status = "paused"
+            elif all(t.status in ("完成", "已跳过") for t in ts):
+                item.status = "done"
+                if any(getattr(t, "verified", False) for t in ts):
+                    item.verified = True
+            elif any(t.status == "失败" for t in ts):
+                item.status = "failed"
+                item.error = "；".join(
+                    t.error for t in ts if getattr(t, "error", ""))
+            else:
+                item.status = "pending"
+            self.local_files.append(item)
+        if groups:
+            self._rebuild_queue_table()
+        if restored or missing:
+            suffix = (f"（{missing} 个本地文件已不存在，标为待注意）"
+                      if missing else "")
+            self._notify(f"已恢复 {restored} 个队列任务{suffix}")
+
+    def _classify_failure(self, exc_text: str):
+        """v5 S6: (category, hint) for a failure, or ("", "") when the
+        core classifier has not landed yet."""
+        if classify_error is None or not exc_text:
+            return ("", "")
+        try:
+            category, hint = classify_error(Exception(exc_text))
+            return (str(category or ""), str(hint or ""))
+        except Exception as exc:
+            debug_log(f"失败分类失败: {exc!r}")
+            return ("", "")
+
+    def _queue_status_text(self, item: LocalFileItem) -> str:
+        text = STATUS_TEXT.get(item.status, item.status)
+        if item.status == "done" and getattr(item, "verified", False):
+            text += " · 已校验"  # v5 S1
+        return text
+
+    def _device_offline_text(self, device: Optional[Device]) -> str:
+        """v5 M9: offline status with the last-seen time when known."""
+        last = getattr(device, "last_seen", "") or "" if device else ""
+        return f"● 离线 · 上次在线 {last}" if last else "● 离线"
+
+    def _restore_column_widths(self):
+        """v5 S10: re-apply remembered Treeview column widths."""
+        for tree_attr, key in (("queue_tree", "queue_col_widths"),
+                               ("file_tree", "remote_col_widths")):
+            tree = getattr(self, tree_attr, None)
+            widths = self.config_manager.settings.get(key) or {}
+            if tree is None or not isinstance(widths, dict):
+                continue
+            for cid, width in widths.items():
+                try:
+                    tree.column(cid, width=max(30, int(width)))
+                except (tk.TclError, TypeError, ValueError):
+                    continue
+
+    def _capture_column_widths(self):
+        """v5 S10: remember Treeview column widths (saved on close)."""
+        try:
+            self.config_manager.settings["queue_col_widths"] = {
+                cid: int(self.queue_tree.column(cid, "width"))
+                for cid, _, _ in QUEUE_COLUMNS}
+            self.config_manager.settings["remote_col_widths"] = {
+                cid: int(self.file_tree.column(cid, "width"))
+                for cid, _, _ in REMOTE_COLUMNS}
+        except Exception as exc:
+            debug_log(f"记录列宽失败: {exc!r}")
 
     def _debounce_search(self):
         self._cancel_after_id("_search_after_id")
@@ -373,6 +570,10 @@ class TkApp:
                     foreground=p["TEXT_SECONDARY"], font=(FONT_FAMILY, 8))
         s.configure("DeviceStatus.TLabel", background=p["CARD_BG"],
                     foreground=p["TEXT_SECONDARY"], font=(FONT_FAMILY, 9))
+        # v5 M9: offline devices go grey (status text also carries the
+        # last-seen time, see _device_offline_text).
+        s.configure("DeviceStatusOffline.TLabel", background=p["CARD_BG"],
+                    foreground="#9a9a9a", font=(FONT_FAMILY, 9))
         s.configure("Accent.TButton", background=p["ACCENT"], foreground="#ffffff",
                     font=(FONT_FAMILY, 10, "bold"), padding=(13, 8), borderwidth=0)
         s.map("Accent.TButton", background=[("active", p["ACCENT_DARK"])])
@@ -569,6 +770,8 @@ class TkApp:
             remote_frame, text="这个目录是空的。", style="CardTitle.TLabel",
             wraplength=520, justify=tk.LEFT)
         self.remote_empty_label.pack(fill=tk.X, pady=(6, 0))
+        # v5 M5: the label doubles as the "加载失败，点我重试" button.
+        self.remote_empty_label.bind("<Button-1>", self._on_remote_empty_click)
 
         # monitor
         monitor = ttk.Frame(outer, style="Card.TFrame", padding=(10, 8))
@@ -627,11 +830,30 @@ class TkApp:
                     text="还没有选择设备 — 在左侧点一行设备即可勾选并设为当前设备。")
                 self.remote_empty_label.pack(fill=tk.X, pady=(6, 0))
             elif not self.remote_files:
-                self.remote_empty_label.configure(
-                    text="这个目录是空的 — 可以把文件发到这台设备，或点“新建文件夹”。")
+                if self._remote_load_error:
+                    # v5 M5: a failed listing is not an empty folder.
+                    self.remote_empty_label.configure(
+                        text="加载失败，点我重试。")
+                    try:
+                        self.remote_empty_label.configure(cursor="hand2")
+                    except tk.TclError:
+                        pass
+                else:
+                    self.remote_empty_label.configure(
+                        text="这个目录是空的 — 可以把文件发到这台设备，或点“新建文件夹”。")
+                    try:
+                        self.remote_empty_label.configure(cursor="")
+                    except tk.TclError:
+                        pass
                 self.remote_empty_label.pack(fill=tk.X, pady=(6, 0))
             else:
                 self.remote_empty_label.pack_forget()
+
+    def _on_remote_empty_click(self, _event=None):
+        """v5 M5: clicking the "加载失败，点我重试" label retries."""
+        if self._remote_load_error and self.active_device_id:
+            self._remote_load_error = ""
+            self.refresh_active_device()
 
     # -- devices ------------------------------------------------------------
     def _rebuild_device_rows(self):
@@ -670,7 +892,7 @@ class TkApp:
             edit_btn.pack(side=tk.RIGHT, padx=(0, 6))
             self.device_rows[device.id] = {
                 "name_var": name_var, "address_var": address_var,
-                "status_var": status_var}
+                "status_var": status_var, "status_label": status_label}
             if not device.enabled:
                 status_var.set("● 已停用")
             # Row-click toggle: clicking anywhere on the row / its text
@@ -732,6 +954,16 @@ class TkApp:
         row = self.device_rows.get(device_id)
         if row:
             row["status_var"].set(status)
+            # v5 M9: offline rows go grey; anything else uses the
+            # normal status style.
+            label = row.get("status_label")
+            if label is not None:
+                try:
+                    label.configure(
+                        style="DeviceStatusOffline.TLabel" if "离线" in status
+                        else "DeviceStatus.TLabel")
+                except tk.TclError:
+                    pass
         self._update_summary()
 
     def selected_devices(self) -> List[Device]:
@@ -762,6 +994,9 @@ class TkApp:
             if not device.enabled:
                 self._set_device_status(device.id, "● 已停用")
                 continue
+            if device.id in self._probing:
+                continue  # v5 P1-7: re-entry guard, no duplicate probes
+            self._probing.add(device.id)
             self._set_device_status(device.id, "● 连接中…")
             threading.Thread(target=self._probe_device, args=(device,), daemon=True).start()
 
@@ -772,14 +1007,29 @@ class TkApp:
             self.dispatcher.post(lambda d=device: self._on_probe_ok(d))
         except Exception as exc:
             debug_log(f"设备 {device.id} 探测失败: {exc}")
-            conn.close()
-            self.dispatcher.post(lambda did=device.id: self._set_device_status(did, "● 离线"))
+            if "正忙" in str(exc):
+                # v5 P1-6: the connection is busy because a transfer
+                # owns it. Never close it here — close() would abort
+                # the running transfer — and never mark the device
+                # offline for it; it is mid-transfer.
+                self.dispatcher.post(
+                    lambda did=device.id: self._set_device_status(did, "● 传输中"))
+            else:
+                conn.close()
+                self.dispatcher.post(
+                    lambda d=device: self._set_device_status(
+                        d.id, self._device_offline_text(d)))
+        finally:
+            self._probing.discard(device.id)
 
     def _probe_single_device(self, device: Device):
         """Probe only one device (used after editing it, not a full rescan)."""
         if not device.enabled:
             self._set_device_status(device.id, "● 已停用")
             return
+        if device.id in self._probing:
+            return  # v5 P1-7: already probing this device
+        self._probing.add(device.id)
         self._set_device_status(device.id, "● 连接中…")
         threading.Thread(target=self._probe_device, args=(device,), daemon=True).start()
 
@@ -839,9 +1089,14 @@ class TkApp:
             messagebox.showwarning("前缀无效", "请输入 /24 前缀，例如 192.168.101。",
                                    parent=self._lan_scan_win)
             return
+        # v5 M4: progress comes from the core's on_progress callback;
+        # the old time-based "已扫 x/255" estimate is gone. If the core
+        # has not landed on_progress yet, the count simply stays at 0
+        # until the scan finishes (never a made-up number).
         self._lan_scan_state = {"running": True, "found": 0, "scanned": 0,
-                                "started_at": time.monotonic(),
-                                "prefix": prefix, "seen": set()}
+                                "prefix": prefix, "seen": set(),
+                                "new_devices": [], "dirty": False}
+        self._lan_scan_cancelled = False
         self._lan_scan_stop = threading.Event()
         self._lan_scan_progress["value"] = 0
         self._lan_scan_list.delete(0, tk.END)
@@ -849,29 +1104,22 @@ class TkApp:
         self._lan_scan_start_btn.configure(state=tk.DISABLED)
         threading.Thread(target=self._run_lan_scan, args=(prefix,),
                          daemon=True).start()
-        self._lan_scan_tick()
 
-    def _lan_scan_tick(self):
-        """Progress ticker (main thread).
+    def _scan_supports_progress(self) -> bool:
+        """Whether this core's scan_lan_ftp accepts on_progress.
 
-        The core scan API reports found servers via on_found but has
-        no per-host progress callback, so the "已扫 x/255" count is a
-        time-based estimate while the scan runs (calibrated to 255
-        hosts / 64 workers * 0.5 s timeout) and is set to exactly 255
-        when the scan finishes. The found count is always exact.
+        Cached; the v5 contract adds the parameter, so this is True
+        once the core lands. Until then the scan still works, it just
+        reports no per-host progress.
         """
-        state = self._lan_scan_state
-        if self._closing or not state.get("running") \
-                or self._lan_scan_win is None \
-                or not self._lan_scan_win.winfo_exists():
-            return
-        elapsed = time.monotonic() - state["started_at"]
-        state["scanned"] = min(254, int(elapsed / 4.0 * 255))
-        self._update_lan_scan_status()
-        try:
-            self.root.after(200, self._lan_scan_tick)
-        except tk.TclError:
-            pass
+        if self._scan_progress_cached is None:
+            try:
+                self._scan_progress_cached = (
+                    scan_lan_ftp is not None
+                    and "on_progress" in inspect.signature(scan_lan_ftp).parameters)
+            except (TypeError, ValueError):
+                self._scan_progress_cached = False
+        return bool(self._scan_progress_cached)
 
     def _update_lan_scan_status(self):
         if self._lan_scan_win is None or not self._lan_scan_win.winfo_exists():
@@ -881,36 +1129,46 @@ class TkApp:
         self._lan_scan_status_var.set(
             f"已扫 {state['scanned']}/255 · 已发现 {state['found']} 台")
 
+    def _lan_scan_progressed(self, done: int, total: int):
+        """Real scan progress from the core (main thread)."""
+        state = self._lan_scan_state
+        if not state.get("running"):
+            return
+        state["scanned"] = max(0, int(done))
+        if self._lan_scan_win is not None and self._lan_scan_win.winfo_exists():
+            self._lan_scan_progress["maximum"] = max(1, int(total) or 255)
+            self._update_lan_scan_status()
+
     def _run_lan_scan(self, prefix: str):
         """Worker thread: never touches Tk directly; everything goes
         through the dispatcher (whose after() safety net is the only
         reliable cross-thread wake-up — event_generate from a worker
         thread is racy and can drop wake-ups, v3 lesson)."""
         stop = self._lan_scan_stop
-        scanned = {"n": 0}
 
-        def on_found(server, *rest):
-            # Core may pass (server, scanned_count) in future; use it
-            # when present, otherwise the ticker estimates progress.
-            if rest and isinstance(rest[0], int):
-                scanned["n"] = rest[0]
+        def on_found(server):
             self.dispatcher.post(
-                lambda s=server: self._lan_scan_found(s, scanned["n"]))
+                lambda s=server: self._lan_scan_found(s))
 
+        def on_progress(done, total):
+            self.dispatcher.post(
+                lambda d=done, t=total: self._lan_scan_progressed(d, t))
+
+        kwargs = dict(prefix=prefix, ports=(2121, 21),
+                      timeout=0.5, max_workers=64,
+                      on_found=on_found, stop_event=stop)
+        if self._scan_supports_progress():
+            kwargs["on_progress"] = on_progress
         try:
-            results = scan_lan_ftp(prefix=prefix, ports=(2121, 21),
-                                   timeout=0.5, max_workers=64,
-                                   on_found=on_found, stop_event=stop)
+            results = scan_lan_ftp(**kwargs)
         except Exception as exc:
             debug_log(f"局域网扫描失败: {exc!r}")
             self.dispatcher.post(lambda ex=exc: self._lan_scan_error(ex))
             return
         self.dispatcher.post(lambda rs=results or []: self._lan_scan_done(rs))
 
-    def _lan_scan_found(self, server, scanned: int = 0):
+    def _lan_scan_found(self, server):
         state = self._lan_scan_state
-        if scanned:
-            state["scanned"] = max(state["scanned"], scanned)
         host = getattr(server, "host", "")
         try:
             port = int(getattr(server, "port", 2121) or 2121)
@@ -926,6 +1184,7 @@ class TkApp:
         if existing is not None:
             # Same host:port — update status/port, never a duplicate.
             existing.port = port
+            existing.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
             self._refresh_device_row(existing)
             self._set_device_status(existing.id, "● 在线")
         else:
@@ -939,9 +1198,14 @@ class TkApp:
                 device = Device(id="device_" + uuid.uuid4().hex[:10],
                                 host_suffix=last, name=f"FTP {host}",
                                 prefix=prefix, port=port, enabled=True)
+                device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
                 self.devices.append(device)
                 self.connections.update_devices(self.devices)
-                self._rebuild_device_rows()
+                # v5 §5-2: do NOT rebuild the whole device list for
+                # every found server — collect and rebuild once when
+                # the scan finishes (see _lan_scan_done).
+                state.setdefault("new_devices", []).append(device)
+                state["dirty"] = True
                 self._set_device_status(device.id, "● 在线")
         state["found"] += 1
         self._update_lan_scan_status()
@@ -961,9 +1225,25 @@ class TkApp:
                 f"扫描完成 · 已扫 255/255 · 已发现 {state['found']} 台")
             self._lan_scan_start_btn.configure(state=tk.NORMAL)
             self._lan_scan_cancel_btn.configure(text="关闭")
+        # v5 §5-2: one rebuild for all devices found during the scan.
+        if state.get("dirty"):
+            self._rebuild_device_rows()
+            state["dirty"] = False
+        # v5 §5-1: check and activate the first newly found device, so
+        # a scan ends with something ready to send to.
+        new_devices = state.get("new_devices") or []
+        if new_devices:
+            first = new_devices[0]
+            var = self.device_vars.get(first.id)
+            if var is not None:
+                var.set(True)
+            self._set_active_device(first)
         # Persist the device list (new devices included).
         self._save_config_now()
-        self._notify(f"局域网扫描完成，发现 {state['found']} 台 FTP 设备")
+        if self._lan_scan_cancelled:
+            self._notify(f"局域网扫描已取消，发现 {state['found']} 台 FTP 设备")
+        else:
+            self._notify(f"局域网扫描完成，发现 {state['found']} 台 FTP 设备")
         self._update_summary()
 
     def _lan_scan_error(self, exc: Exception):
@@ -979,6 +1259,7 @@ class TkApp:
         # Cancelling only signals the worker thread; the dialog itself
         # is modeless and takes no grab, so nothing can be stranded.
         if self._lan_scan_state.get("running"):
+            self._lan_scan_cancelled = True
             stop = self._lan_scan_stop
             if stop is not None:
                 stop.set()
@@ -993,6 +1274,9 @@ class TkApp:
 
     def _on_probe_ok(self, device: Device):
         self._set_device_status(device.id, "● 在线")
+        # v5 M9: remember when this device was last seen online.
+        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        self._save_config_debounced()
         if not device.name:
             conn = self.connections.get(device.id)
             text = f"{conn.server_banner} {conn.system_name}".lower()
@@ -1021,26 +1305,41 @@ class TkApp:
         conn = self.connections.get(device.id)
         try:
             conn.ensure_connected()
-            self.dispatcher.post(lambda did=device.id: self._set_device_status(did, "● 在线"))
-        except Exception:
+            self.dispatcher.post(lambda d=device: self._on_auto_refresh_ok(d))
+        except Exception as exc:
+            if "正忙" in str(exc):
+                # v5 P1-6: a transfer owns the connection; leave the
+                # status alone and never close the connection.
+                return
             conn.close()
-            self.dispatcher.post(lambda did=device.id: self._set_device_status(did, "● 离线"))
+            self.dispatcher.post(
+                lambda d=device: self._set_device_status(
+                    d.id, self._device_offline_text(d)))
+
+    def _on_auto_refresh_ok(self, device: Device):
+        self._set_device_status(device.id, "● 在线")
+        device.last_seen = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        self._save_config_debounced()
 
     def _update_summary(self):
-        online = sum(1 for s in self.device_status.values() if "在线" in s)
+        # "上次在线" contains "在线" — only an exact "● 在线" counts.
+        online = sum(1 for s in self.device_status.values()
+                     if s.startswith("● 在线"))
         selected = len(self.selected_devices())
         active = sum(1 for i in self.local_files if i.status != "done")
         self.summary_var.set(
             f"局域网 Android ↔ Windows · 已选 {selected} 台设备 · 在线 {online} 台 · "
             f"远程 {len(self.remote_files)} 项 · 队列 {active} 项")
         self.device_summary_var.set(f"已选 {selected} 台 · 在线 {online} 台 · 可多选发送")
-        counts = {"pending": 0, "uploading": 0, "failed": 0, "attention": 0}
+        counts = {"pending": 0, "uploading": 0, "failed": 0, "attention": 0,
+                  "paused": 0}
         for item in self.local_files:
             if item.status in counts:
                 counts[item.status] += 1
         self.queue_summary_var.set(
             f"待发送 {counts['pending']} · 上传中 {counts['uploading']} · "
-            f"失败 {counts['failed']} · 待确认 {counts['attention']}")
+            f"失败 {counts['failed']} · 待确认 {counts['attention']} · "
+            f"已暂停 {counts['paused']}")
         self._update_empty_states()
 
     # -- remote files: navigation, listing, operations ---------------------
@@ -1122,6 +1421,7 @@ class TkApp:
     def _clear_remote_files(self):
         self.remote_files.clear()
         self.file_checked.clear()
+        self._remote_load_error = ""
         for iid in self.file_tree.get_children():
             self.file_tree.delete(iid)
         self._update_summary()
@@ -1131,6 +1431,13 @@ class TkApp:
             return
         device = next((d for d in self.devices if d.id == self.active_device_id), None)
         if not device:
+            return
+        # v5 U5: the listing shares the device's single FTP control
+        # connection with transfers — if a transfer owns it, listing
+        # is refused by the core. Say so and wait; never report an
+        # error, never mark the device offline, never kick a subdir.
+        if self.connections.get(device.id).is_busy:
+            self.status_var.set(f"{device.display_name} 正在传输，稍后再刷新。")
             return
         self.active_device_var.set(f"当前：{device.display_name}")
         self.status_var.set(f"正在读取 {device.display_name} 的远程目录……")
@@ -1155,6 +1462,13 @@ class TkApp:
 
     def _on_list_remote_failed(self, exc: Exception, device_id: str,
                                remote_dir: str = ""):
+        if "正忙" in str(exc):
+            # v5 U5: the listing lost the race with a transfer that
+            # started after the is_busy check in refresh_active_device.
+            # Not a failure, not offline, and never kick the user out
+            # of the subdirectory they are looking at.
+            self.status_var.set("设备正在传输，稍后再刷新。")
+            return
         # v4: the remembered directory may no longer exist on the
         # phone — fall back to REMOTE_ROOT once instead of stranding
         # the user in an unreadable folder.
@@ -1171,8 +1485,15 @@ class TkApp:
                 self._save_config_debounced()
             self.refresh_active_device()
             return
-        self.status_var.set(f"读取失败：{compact_error(exc)}")
-        self._set_device_status(device_id, "● 离线")
+        # v5 M5: remember the failure so the remote area can show
+        # "加载失败，点我重试" instead of pretending the folder is empty.
+        self._remote_load_error = str(exc) or "未知错误"
+        category, hint = self._classify_failure(str(exc))
+        suffix = f"（{category}：{hint}）" if hint else ""
+        self.status_var.set(f"读取失败：{compact_error(exc)}{suffix}")
+        device = next((d for d in self.devices if d.id == device_id), None)
+        self._set_device_status(device_id, self._device_offline_text(device))
+        self._update_empty_states()
 
     def _display_remote_files(self, files, device: Device, elapsed_ms: float,
                               remote_dir: str):
@@ -1182,11 +1503,27 @@ class TkApp:
                 or remote_dir != self.current_remote_dir:
             return
         self.remote_files = files
-        self.file_checked = {f.name: False for f in files if not f.is_dir}
+        # v5 U6: keep the old selections by file name across refreshes.
+        old_checked = dict(self.file_checked)
+        self.file_checked = {f.name: old_checked.get(f.name, False)
+                             for f in files if not f.is_dir}
+        self._remote_load_error = ""
+        # v5 S10: re-apply the remembered sort order to the new listing.
+        if self._remote_sort_key:
+            keys = self._remote_sort_keys()
+            if self._remote_sort_key in keys:
+                self.remote_files.sort(
+                    key=keys[self._remote_sort_key],
+                    reverse=self._remote_sort_reverse)
         self._rebuild_remote_table()
         self.status_var.set(f"{device.display_name} · {len(files)} 个项目 · {elapsed_ms:.0f} ms")
         self._set_device_status(device.id, "● 在线")
         self._update_summary()
+
+    def _remote_sort_keys(self):
+        return {"name": lambda f: f.name.lower(), "size": lambda f: f.size,
+                "modified": lambda f: f.modified,
+                "type": lambda f: get_file_type(f.name)}
 
     def _rebuild_remote_table(self):
         query = self.search_var.get().strip().lower()
@@ -1224,9 +1561,7 @@ class TkApp:
         self.file_tree.item(name, tags=tags)
 
     def _sort_remote_files(self, column: str):
-        keys = {"name": lambda f: f.name.lower(), "size": lambda f: f.size,
-                "modified": lambda f: f.modified,
-                "type": lambda f: get_file_type(f.name)}
+        keys = self._remote_sort_keys()
         if column not in keys:
             return
         if self._remote_sort_key == column:
@@ -1235,6 +1570,10 @@ class TkApp:
             self._remote_sort_key = column
             self._remote_sort_reverse = False
         self.remote_files.sort(key=keys[column], reverse=self._remote_sort_reverse)
+        # v5 S10: remember the sort order across restarts.
+        self.config_manager.settings["remote_sort_key"] = column
+        self.config_manager.settings["remote_sort_reverse"] = self._remote_sort_reverse
+        self._save_config_debounced()
         self._rebuild_remote_table()
 
     # -- row-click helpers ----------------------------------------------------
@@ -1259,14 +1598,20 @@ class TkApp:
             return
         if self._is_modifier_click(event):
             return  # let Tk do range / extend selection
-        if self._is_double_click("remote", item_id):
-            self._select_tree_row(self.file_tree, item_id)
-            return "break"
         self._select_tree_row(self.file_tree, item_id)
         f = next((x for x in self.remote_files if x.name == item_id), None)
         if not f or f.is_dir:
             return "break"  # folders have no checkbox; selection only
+        if self._is_double_click("remote", item_id):
+            # v5 P1-2: the first click already toggled once — undo it
+            # so a double-click nets zero (like Qt), instead of
+            # flipping the checkbox as a side effect of opening.
+            if self._click_toggled.pop(("remote", item_id), False):
+                self.file_checked[item_id] = not self.file_checked.get(item_id, False)
+                self._update_remote_row(item_id)
+            return "break"
         self.file_checked[item_id] = not self.file_checked.get(item_id, False)
+        self._click_toggled[("remote", item_id)] = True
         self._update_remote_row(item_id)
         return "break"
 
@@ -1622,6 +1967,7 @@ class TkApp:
         if added:
             self._notify(f"已添加 {added} 个文件到待发送队列")
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def _queue_row_tag(self, item: LocalFileItem) -> tuple:
         if item.checked:
@@ -1634,7 +1980,7 @@ class TkApp:
         self.queue_tree.insert("", tk.END, iid=item.id,
                                values=(check, self._queue_display_name(item),
                                        format_size(item.size),
-                                       STATUS_TEXT.get(item.status, item.status),
+                                       self._queue_status_text(item),
                                        "", item.error),
                                tags=self._queue_row_tag(item))
 
@@ -1652,7 +1998,7 @@ class TkApp:
             progress = "100%"
         self.queue_tree.item(item.id, values=(
             "☑" if item.checked else "☐", self._queue_display_name(item),
-            format_size(item.size), STATUS_TEXT.get(item.status, item.status),
+            format_size(item.size), self._queue_status_text(item),
             progress, display_error("", item.error) if item.error else ""))
         self.queue_tree.item(item.id, tags=self._queue_row_tag(item))
 
@@ -1673,16 +2019,19 @@ class TkApp:
             return
         if self._is_modifier_click(event):
             return  # let Tk do range / extend selection
-        if self._is_double_click("queue", item_id):
-            self._select_tree_row(self.queue_tree, item_id)
-            return "break"
         self._select_tree_row(self.queue_tree, item_id)
         item = self._find_local(item_id)
         if not item:
             return "break"
-        if item.status == "done":
-            return "break"  # done rows can never be selected for upload
+        if self._is_double_click("queue", item_id):
+            # v5 P1-2: undo the first click's toggle so a double-click
+            # (open containing folder) nets zero checkbox flips.
+            if self._click_toggled.pop(("queue", item_id), False):
+                item.checked = not item.checked
+                self._refresh_queue_row(item)
+            return "break"
         item.checked = not item.checked
+        self._click_toggled[("queue", item_id)] = True
         self._refresh_queue_row(item)
         return "break"
 
@@ -1695,8 +2044,12 @@ class TkApp:
             return
         col = self.queue_tree.identify_column(event.x)
         if col == "#6" and item.error:
-            show_error_details(self.root, "传输错误详情",
-                               compact_error(Exception(item.error)), item.error)
+            # v5 S6: put the classified hint on top of the raw error.
+            category, hint = self._classify_failure(item.error)
+            short = compact_error(Exception(item.error))
+            if hint:
+                short = f"{category}：{hint}\n{short}" if category else f"{hint}\n{short}"
+            show_error_details(self.root, "传输错误详情", short, item.error)
         else:
             self._open_in_explorer(Path(item.path).parent)
 
@@ -1730,31 +2083,75 @@ class TkApp:
         self.local_files = [x for x in self.local_files if x.id != item_id]
         self._rebuild_queue_table()
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def remove_selected_local_files(self):
-        for item in [x for x in self.local_files if x.checked]:
+        # v5 U2: removing the whole checked queue used to happen with
+        # no confirmation at all (a single misclick wiped hundreds of
+        # files). Ask once, and spell out that uploading items are
+        # cancelled too.
+        checked = [x for x in self.local_files if x.checked]
+        if not checked:
+            return
+        uploading = [x for x in checked if x.status == "uploading"]
+        if uploading:
+            msg = (f"确定移除已勾选的 {len(checked)} 个队列项吗？\n"
+                   f"其中 {len(uploading)} 个正在上传，移除将取消它们的传输。")
+        else:
+            msg = f"确定移除已勾选的 {len(checked)} 个队列项吗？"
+        if not messagebox.askyesno("确认移除", msg, parent=self.root):
+            return
+        for item in checked:
             for tid in item.task_ids:
                 self.engine.cancel_task(tid)
         self.local_files = [x for x in self.local_files if not x.checked]
         self._rebuild_queue_table()
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def retry_specific_local_file(self, item_id: str):
         item = self._find_local(item_id)
-        if not item or item.status not in ("failed", "canceled", "attention"):
+        # v5 P1-4: a finished file can be re-sent (same as Qt).
+        if not item or item.status not in ("failed", "canceled", "attention", "done"):
             return
         if item.status == "attention" and not messagebox.askyesno(
                 "确认重试", "您已确认远程目录中不存在该文件或文件不完整吗？继续将再次上传。"):
             return
         item.status = "pending"; item.error = ""; item.transferred = 0; item.checked = True
         self._refresh_queue_row(item)
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def retry_failed_local_files(self):
-        for item in self.local_files:
-            if item.status == "failed":
-                item.status = "pending"; item.error = ""; item.checked = True
-                self._refresh_queue_row(item)
+        # v5 M6: one click retries every failed task via the engine.
+        retry_all = getattr(self.engine, "retry_all_failed", None)
+        retried = 0
+        if callable(retry_all):
+            try:
+                retried = int(retry_all() or 0)
+            except Exception as exc:
+                debug_log(f"全部重试失败: {exc!r}")
+        if retried > 0:
+            # The engine re-queued the failed tasks (same task
+            # objects); show their rows as pending again.
+            for item in self.local_files:
+                if item.status == "failed":
+                    item.status = "pending"; item.error = ""; item.checked = True
+                    self._refresh_queue_row(item)
+            self._notify(f"已重试 {retried} 个失败任务")
+        else:
+            # Core without retry_all_failed, or nothing left in the
+            # engine (tasks pruned): mark failed rows pending so the
+            # user can press 发送 to re-send them.
+            count = 0
+            for item in self.local_files:
+                if item.status == "failed":
+                    item.status = "pending"; item.error = ""; item.checked = True
+                    self._refresh_queue_row(item)
+                    count += 1
+            if count:
+                self._notify(f"已将 {count} 个失败项标为待发送，点“发送”重新传输")
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     # -- pause / resume (v4) ---------------------------------------------
     def _pause_local_item(self, item_id: str):
@@ -1779,6 +2176,7 @@ class TkApp:
             self._refresh_queue_row(item)
             self._notify(f"已暂停：{self._queue_display_name(item)}")
             self._update_summary()
+            self._save_config_debounced()  # v5 M2: persist the queue
 
     def _resume_local_item(self, item_id: str):
         item = self._find_local(item_id)
@@ -1802,6 +2200,17 @@ class TkApp:
             self._refresh_queue_row(item)
             self._notify(f"已继续：{self._queue_display_name(item)}")
             self._update_summary()
+            self._save_config_debounced()  # v5 M2: persist the queue
+        else:
+            # The pause may still be aborting the transfer in the
+            # worker thread (task.paused but not yet "已暂停"); the
+            # engine only accepts a resume once the abort lands.
+            tasks = getattr(self.engine, "tasks", {}) or {}
+            aborting = any(
+                getattr(tasks.get(tid), "paused", False)
+                for tid in item.task_ids if tasks.get(tid) is not None)
+            if aborting:
+                self._notify("任务正在暂停，稍等片刻再点“继续”。")
 
     def _sync_paused_rows(self):
         """Reflect engine pause state in queue rows (pause_all path)."""
@@ -1828,6 +2237,7 @@ class TkApp:
         self._sync_paused_rows()
         self._notify("已全部暂停")
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def _resume_all_tasks(self):
         resume_all = getattr(self.engine, "resume_all", None)
@@ -1847,6 +2257,7 @@ class TkApp:
                 self._refresh_queue_row(item)
         self._notify("已全部继续")
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def clear_queue(self):
         if not messagebox.askyesno("清空队列", "确定要清空所有传输队列吗？正在传输的项目也会被取消。"):
@@ -1857,10 +2268,12 @@ class TkApp:
         self.local_files.clear()
         self._rebuild_queue_table()
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
 
     def selected_local_items(self) -> List[LocalFileItem]:
+        # v5 P1-4: done rows can be re-sent (same as Qt).
         return [x for x in self.local_files
-                if x.checked and x.status in ("pending", "failed", "canceled")]
+                if x.checked and x.status in ("pending", "failed", "canceled", "done")]
 
     # -- batch totals (status bar) ----------------------------------------------
     def _batch_add(self, count: int, total_bytes: int):
@@ -1920,35 +2333,72 @@ class TkApp:
 
     def _on_task_progress(self, task: TransferTask, done: int, total: int, speed: float):
         # v3 engine signature: (task, done_bytes, total_bytes, speed).
-        percent = format_percent(done, total)
+        # Percent / ETA are derived here from done/total — never re-read
+        # mutable task.transferred (Qt does the same).
+        transferred = max(0, int(done))
+        total_bytes = int(total) if total else task.size
+        percent = format_percent(transferred, total_bytes)
         self.progress["value"] = int(percent)
-        eta = format_eta((task.size - task.transferred) / speed
-                         if speed > 0 and task.size > 0 else 0)
+        eta = format_eta((total_bytes - transferred) / speed
+                         if speed > 0 and total_bytes > 0 else 0)
         direction = "⬆" if task.direction == "upload" else "⬇"
         self.transfer_var.set(
             f"{direction} {task.device_name} · {Path(task.local_path).name} · {percent:.0f}% · "
-            f"{format_size(task.transferred)}/{format_size(task.size)} · "
+            f"{format_size(transferred)}/{format_size(total_bytes)} · "
             f"{format_speed(speed)} · 剩余{eta}")
         entry = self._batch["active"].get(task.task_id)
         if entry is not None:
-            entry["transferred"] = task.transferred
+            entry["transferred"] = transferred
             entry["speed"] = speed
         self._update_total_progress()
         if task.local_file_id:
             item = self._find_local(task.local_file_id)
             if item:
-                item.transferred = task.transferred
-                item.status = "uploading"
+                item.transferred = transferred
+                # v5 U1/P1-8: a progress tick racing a pause must not
+                # flip the row back to "uploading" after the pause.
+                item.status = "paused" if getattr(task, "paused", False) \
+                    else "uploading"
                 self._refresh_queue_row(item)
 
     def _on_task_finished(self, task: TransferTask):
+        # v5 U1 (copied from Qt): the engine emits finished for a
+        # paused task — either it was paused between dequeue and start
+        # (never started, no active count to drop) or its running
+        # transfer was aborted for the pause (started, so drop one
+        # active). Either way the task is still alive and resumable:
+        # no done count, no history-style aggregation, no remote
+        # refresh.
+        if getattr(task, "paused", False) or task.status == "已暂停":
+            self._batch["active"].pop(task.task_id, None)
+            self._update_total_progress()
+            if task.local_file_id:
+                item = self._find_local(task.local_file_id)
+                if item:
+                    item.device_results[task.device_id] = "已暂停"
+                    item.status = "paused"
+                    self._refresh_queue_row(item)
+            self.status_var.set(
+                f"已暂停：{task.device_name} · {Path(task.local_path).name}")
+            self._update_summary()
+            self._save_config_debounced()  # v5 M2: persist the queue
+            return
+        verified = bool(getattr(task, "verified", False))
         skipped = bool(getattr(task, "skipped", False))
         status_text = "已跳过" if skipped else {"完成": "完成", "已取消": "已取消",
                        "待确认": "待确认"}.get(task.status, "失败")
+        if task.status == "完成" and verified:
+            status_text = "完成（已校验）"  # v5 S1
         short = compact_error(Exception(task.error)) if task.error else ""
+        hint_suffix = ""
+        if task.error:
+            category, hint = self._classify_failure(task.error)  # v5 S6
+            if hint:
+                hint_suffix = f"（{category}：{hint}）" if category else f"（{hint}）"
         self.status_var.set(
             f"{status_text}：{task.device_name} · {Path(task.local_path).name}"
-            + (f" · {short}" if short else ""))
+            + (f" · {short}" if short else "")
+            + hint_suffix)
         entry = self._batch["active"].pop(task.task_id, None)
         if entry is not None and task.status == "完成" and not skipped:
             self._batch["finished_bytes"] += task.size
@@ -1958,8 +2408,16 @@ class TkApp:
             item = self._find_local(task.local_file_id)
             if item:
                 item.device_results[task.device_id] = "已跳过" if skipped else task.status
+                if verified:
+                    item.verified = True
                 pending = [self.engine.tasks.get(tid) for tid in item.task_ids]
-                if all(t is None or t.status not in ("等待", "传输中", "重试中") for t in pending):
+                if any(t is not None and t.status == "已暂停" for t in pending):
+                    # One leg is paused and can still resume; the item
+                    # stays paused until every leg reaches a terminal
+                    # state (a later finish re-runs this aggregation).
+                    item.status = "paused"
+                elif all(t is None or t.status not in ("等待", "传输中", "重试中", "已暂停")
+                         for t in pending):
                     statuses = set(item.device_results.values())
                     if statuses and all(s in ("完成", "已跳过") for s in statuses):
                         item.status = "skipped" if all(s == "已跳过" for s in statuses) else "done"
@@ -1977,6 +2435,7 @@ class TkApp:
                     item.checked = False
                 self._refresh_queue_row(item)
         self._update_summary()
+        self._save_config_debounced()  # v5 M2: persist the queue
         if task.direction == "upload" and task.device_id == self.active_device_id:
             if self._remote_refresh_after is None:
                 self._remote_refresh_after = self._schedule_after(800, self._debounced_remote_refresh)
@@ -2005,7 +2464,7 @@ class TkApp:
         dialog = tk.Toplevel(self.root)
         self._device_dialog_win = dialog
         dialog.title("编辑设备" if device else "添加设备")
-        dialog.geometry("500x420")
+        dialog.geometry("500x540")
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.focus_set()
@@ -2026,6 +2485,20 @@ class TkApp:
         ttk.Label(frame, text="端口").pack(anchor=tk.W)
         port_var = tk.StringVar(value=str(device.port if device else 2121))
         ttk.Entry(frame, textvariable=port_var).pack(fill=tk.X, pady=(0, 10))
+        # v5 M1: FTP account login. Username/password are optional —
+        # empty means anonymous (the old behaviour). The password is
+        # masked and is never written to any log.
+        ttk.Label(frame, text="FTP 用户名（可选，留空为匿名登录）").pack(anchor=tk.W)
+        username_var = tk.StringVar(
+            value=getattr(device, "username", "") or "" if device else "")
+        ttk.Entry(frame, textvariable=username_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(frame, text="FTP 密码（可选，留空为匿名登录）").pack(anchor=tk.W)
+        password_var = tk.StringVar(
+            value=getattr(device, "password", "") or "" if device else "")
+        ttk.Entry(frame, textvariable=password_var, show="*").pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(frame, text="密码只保存在本机 devices.json 里，不会出现在日志中。",
+                  style="CardTitle.TLabel", wraplength=440,
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 10))
         enabled_var = tk.BooleanVar(value=device.enabled if device else True)
         ttk.Checkbutton(frame, text="启用此设备", variable=enabled_var).pack(anchor=tk.W, pady=(5, 10))
 
@@ -2048,17 +2521,25 @@ class TkApp:
                 self.config_manager.current_prefix_presets.append(prefix)
             is_new = device is None
             target = device
+            # v5 M1: plain attribute assignment works whether or not
+            # the core Device dataclass has the fields yet (the core
+            # persists them once it does; until then they live on the
+            # object for this session).
             if target:
                 target.name = name_var.get().strip()
                 target.prefix = prefix
                 target.host_suffix = suffix
                 target.port = port
                 target.enabled = enabled_var.get()
+                target.username = username_var.get().strip()
+                target.password = password_var.get()
             else:
                 target = Device(
                     id="device_" + uuid.uuid4().hex[:10], host_suffix=suffix,
                     name=name_var.get().strip(), prefix=prefix, port=port,
                     enabled=enabled_var.get())
+                target.username = username_var.get().strip()
+                target.password = password_var.get()
                 self.devices.append(target)
             self._save_config_now()
             self.connections.update_devices(self.devices)
@@ -2084,7 +2565,7 @@ class TkApp:
         dialog = tk.Toplevel(self.root)
         self._settings_win = dialog
         dialog.title("设置")
-        dialog.geometry("460x360")
+        dialog.geometry("460x560")
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.focus_set()
@@ -2112,6 +2593,32 @@ class TkApp:
         interval_var = tk.StringVar(
             value=str(self.config_manager.runtime_settings["progress_ui_interval_ms"]))
         ttk.Entry(frame, textvariable=interval_var).pack(fill=tk.X, pady=(0, 10))
+        # v5 M10: global speed limit in KB/s (0 = unlimited).
+        ttk.Label(frame, text="限速（KB/s，0 = 不限速）").pack(anchor=tk.W)
+        try:
+            _limit = int(self.config_manager.settings.get("speed_limit_kbps") or 0)
+        except (TypeError, ValueError):
+            _limit = 0
+        speed_var = tk.StringVar(value=str(max(0, _limit)))
+        ttk.Entry(frame, textvariable=speed_var).pack(fill=tk.X, pady=(0, 10))
+        # v5 S7: retry count + backoff. Persisted in settings; applied
+        # to the engine when it exposes a setter. The dialog counts
+        # RETRIES (0 = never retry); the core counts TOTAL attempts
+        # (1 = never retry), so retries+1 is passed through.
+        ttk.Label(frame, text="失败重试次数 (0–4)").pack(anchor=tk.W)
+        try:
+            _retries = int(self.config_manager.settings.get("retry_max_attempts", 2))
+        except (TypeError, ValueError):
+            _retries = 2
+        retry_var = tk.StringVar(value=str(max(0, min(4, _retries))))
+        ttk.Entry(frame, textvariable=retry_var).pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(frame, text="重试退避起步（毫秒，100–10000）").pack(anchor=tk.W)
+        try:
+            _backoff = int(self.config_manager.settings.get("retry_backoff_ms", 500))
+        except (TypeError, ValueError):
+            _backoff = 500
+        backoff_var = tk.StringVar(value=str(max(100, min(10000, _backoff))))
+        ttk.Entry(frame, textvariable=backoff_var).pack(fill=tk.X, pady=(0, 10))
 
         def save():
             label = policy_combo.get()
@@ -2132,9 +2639,48 @@ class TkApp:
             self.config_manager.runtime_settings = validated
             self.engine.apply_runtime(validated["max_parallel_transfers"],
                                       validated["progress_ui_interval_ms"])
+            # v5 M10: validate + store the speed limit, apply live.
+            try:
+                kbps = max(0, int(speed_var.get().strip() or 0))
+            except ValueError:
+                messagebox.showwarning("输入错误", "限速必须是大于等于 0 的整数（KB/s）。",
+                                       parent=dialog)
+                return
+            self.config_manager.settings["speed_limit_kbps"] = kbps
+            set_limit = getattr(self.engine, "set_speed_limit", None)
+            if callable(set_limit):
+                try:
+                    set_limit(kbps)
+                except Exception as exc:
+                    debug_log(f"应用限速失败: {exc!r}")
+                    messagebox.showwarning("限速未生效",
+                                           f"限速已保存，但当前核心应用失败：{exc}",
+                                           parent=dialog)
+            # v5 S7: validate + store retry settings.
+            try:
+                retries = max(0, min(4, int(retry_var.get().strip() or 2)))
+                backoff = max(100, min(10000, int(backoff_var.get().strip() or 500)))
+            except ValueError:
+                messagebox.showwarning("输入错误", "重试次数和退避必须是整数。",
+                                       parent=dialog)
+                return
+            self.config_manager.settings["retry_max_attempts"] = retries
+            self.config_manager.settings["retry_backoff_ms"] = backoff
+            set_retry = getattr(self.engine, "set_retry_settings", None)
+            if callable(set_retry):
+                try:
+                    # Core counts TOTAL attempts per direction and
+                    # backoff in seconds; the dialog counts retries
+                    # (0–4) and backoff in milliseconds.
+                    set_retry(download_attempts=retries + 1,
+                              upload_attempts=retries + 1,
+                              base_seconds=backoff / 1000.0)
+                except Exception as exc:
+                    debug_log(f"应用重试设置失败: {exc!r}")
             self._save_config_now()
             self._close_dialog(dialog, "_settings_win")
-            self._notify(f"设置已保存：冲突策略为{label}")
+            self._notify(f"设置已保存：冲突策略为{label}，限速 "
+                         f"{'不限' if kbps == 0 else str(kbps) + ' KB/s'}")
 
         btns = ttk.Frame(frame)
         btns.pack(fill=tk.X, pady=(10, 0))
@@ -2187,39 +2733,41 @@ class TkApp:
         threading.Thread(target=self._load_history_worker, args=(device_id,),
                          daemon=True).start()
 
-        def export_csv():
-            import csv
-            import datetime
-            records = list(self._history_records)
-            if not records:
-                messagebox.showinfo("导出", "没有历史记录可导出。", parent=win)
-                return
-            path = filedialog.asksaveasfilename(
-                parent=win, defaultextension=".csv",
-                filetypes=[("CSV 文件", "*.csv")],
-                initialfile=f"transfer_history_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
-            if not path:
-                return
-            try:
-                with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(["时间", "方向", "设备", "文件名", "大小", "状态", "错误信息"])
-                    for rec in records:
-                        dt = datetime.datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-                        writer.writerow([dt, "上传" if rec.direction == "upload" else "下载",
-                                         rec.device_name, rec.file_name, format_size(rec.size),
-                                         rec.status, rec.error])
-                messagebox.showinfo("导出成功", f"已导出到：{path}", parent=win)
-            except Exception as exc:
-                messagebox.showerror("导出失败", f"导出历史记录失败：{exc}", parent=win)
-
         btns = ttk.Frame(frame)
         btns.pack(fill=tk.X, pady=(10, 0))
         ttk.Button(btns, text="清空历史",
                    command=self._clear_history_and_close).pack(side=tk.LEFT)
-        ttk.Button(btns, text="导出 CSV", command=export_csv).pack(side=tk.LEFT, padx=6)
+        ttk.Button(btns, text="导出 CSV",
+                   command=lambda: self._export_history_csv(win)).pack(side=tk.LEFT, padx=6)
         ttk.Button(btns, text="关闭",
                    command=lambda: self._close_dialog(win, "_history_win")).pack(side=tk.RIGHT)
+
+    def _export_history_csv(self, win):
+        """v5 S5: export the loaded history records to a CSV file."""
+        import csv
+        import datetime
+        records = list(self._history_records)
+        if not records:
+            messagebox.showinfo("导出", "没有历史记录可导出。", parent=win)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=win, defaultextension=".csv",
+            filetypes=[("CSV 文件", "*.csv")],
+            initialfile=f"transfer_history_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
+                writer.writerow(["时间", "方向", "设备", "文件名", "大小", "状态", "错误信息"])
+                for rec in records:
+                    dt = datetime.datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                    writer.writerow([dt, "上传" if rec.direction == "upload" else "下载",
+                                     rec.device_name, rec.file_name, format_size(rec.size),
+                                     rec.status, rec.error])
+            messagebox.showinfo("导出成功", f"已导出到：{path}", parent=win)
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"导出历史记录失败：{exc}", parent=win)
 
     def _load_history_worker(self, device_id):
         # Core v3: get_*() raises TimeoutError/RuntimeError on load
@@ -2284,11 +2832,20 @@ class TkApp:
         if self._closing:
             return
         self._closing = True
-        # Save first (including window geometry), then cancel timers.
+        # Stop a running LAN scan first so its worker thread exits
+        # instead of posting into a closed dispatcher.
+        if self._lan_scan_state.get("running"):
+            stop = self._lan_scan_stop
+            if stop is not None:
+                stop.set()
+            self._lan_scan_state["running"] = False
+        # Save first (including window geometry and column widths),
+        # then cancel timers.
         try:
             self.config_manager.settings["window_geometry"] = self.root.geometry()
         except tk.TclError:
             pass
+        self._capture_column_widths()  # v5 S10
         self._save_config_now()
         for event in list(self.engine.cancel_events.values()):
             event.set()

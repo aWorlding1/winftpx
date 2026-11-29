@@ -34,7 +34,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .logging_setup import debug_log
 from .models import Device
@@ -55,6 +55,14 @@ CONNECTION_HEALTH_TTL_SECONDS = 8.0
 MAX_RETAINED_TASKS = 2000
 MAX_DOWNLOAD_RECOVERY_ATTEMPTS = 2
 DOWNLOAD_RETRY_BASE_SECONDS = 0.5
+# v5 S2/S7: upload gets one recovery attempt by default (it used to
+# have none while downloads had two). All three are overridable via
+# settings (retry_download_attempts / retry_upload_attempts are TOTAL
+# attempts, 1 = no retry) and TransferEngine.set_retry_settings().
+MAX_UPLOAD_RECOVERY_ATTEMPTS = 1
+DEFAULT_RETRY_DOWNLOAD_ATTEMPTS = MAX_DOWNLOAD_RECOVERY_ATTEMPTS + 1
+DEFAULT_RETRY_UPLOAD_ATTEMPTS = MAX_UPLOAD_RECOVERY_ATTEMPTS + 1
+DEFAULT_SPEED_LIMIT_KBPS = 0  # v5 M10: 0 = unlimited
 
 CONFLICT_POLICIES = ("rename", "overwrite", "skip")
 DEFAULT_CONFLICT_POLICY = "rename"
@@ -71,7 +79,9 @@ DEFAULT_INTERACTION_SETTINGS = {"reduce_motion": False}
 
 
 def _recovery_path(path: Path, label: str) -> Path:
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    # v5 audit §3.2: a seconds-only stamp lets two corruptions in the
+    # same second overwrite each other's isolation file.
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     return path.with_name(f"{path.stem}.{label}.{stamp}{path.suffix}")
 
 
@@ -107,6 +117,17 @@ class ConfigManager:
         self.interaction_settings = DEFAULT_INTERACTION_SETTINGS.copy()
         # Set by load() when a file had to be recovered; UI shows it once.
         self.load_warning: str = ""
+        # v5 C4: True when load() fell back to defaults because the
+        # file was corrupt/unreadable AND the original file is still
+        # at self.path (isolation failed or was impossible). save()
+        # refuses to overwrite in that state, so a later save can
+        # never destroy the user's original device list.
+        self._loaded_defaults_because_corrupt = False
+        # v5 M10 / S7: validated in _apply_settings().
+        self.speed_limit_kbps = DEFAULT_SPEED_LIMIT_KBPS
+        self.retry_download_attempts = DEFAULT_RETRY_DOWNLOAD_ATTEMPTS
+        self.retry_upload_attempts = DEFAULT_RETRY_UPLOAD_ATTEMPTS
+        self.retry_base_seconds = DOWNLOAD_RETRY_BASE_SECONDS
 
     # -- validation -----------------------------------------------------
     @staticmethod
@@ -153,6 +174,17 @@ class ConfigManager:
         presets = [str(p).strip() for p in raw if isinstance(p, str) and str(p).strip()]
         return presets or DEFAULT_PREFIX_PRESETS.copy()
 
+    def _isolate_corrupt(self) -> Optional[Path]:
+        """Move the corrupt config file aside; returns the new path,
+        or None when the move failed (the original is still in place)."""
+        recovered = _recovery_path(self.path, "corrupt")
+        try:
+            self.path.replace(recovered)
+            return recovered
+        except Exception as move_exc:
+            debug_log(f"配置损坏且隔离失败: {move_exc}")
+            return None
+
     # -- load / save ----------------------------------------------------
     def _default_devices(self) -> List[Device]:
         return [
@@ -190,10 +222,39 @@ class ConfigManager:
             settings.get("runtime", {}))
         self.interaction_settings = self._validated_interaction_settings(
             settings.get("interaction", {}))
+        # v5 M10 / S7: global speed limit (KB/s, 0 = unlimited) and
+        # retry policy (TOTAL attempts, 1 = no retry; base backoff).
+        try:
+            self.speed_limit_kbps = max(
+                0, int(settings.get("speed_limit_kbps",
+                                    DEFAULT_SPEED_LIMIT_KBPS)))
+        except (TypeError, ValueError):
+            self.speed_limit_kbps = DEFAULT_SPEED_LIMIT_KBPS
+        try:
+            self.retry_download_attempts = max(
+                1, min(5, int(settings.get(
+                    "retry_download_attempts",
+                    DEFAULT_RETRY_DOWNLOAD_ATTEMPTS))))
+        except (TypeError, ValueError):
+            self.retry_download_attempts = DEFAULT_RETRY_DOWNLOAD_ATTEMPTS
+        try:
+            self.retry_upload_attempts = max(
+                1, min(5, int(settings.get(
+                    "retry_upload_attempts",
+                    DEFAULT_RETRY_UPLOAD_ATTEMPTS))))
+        except (TypeError, ValueError):
+            self.retry_upload_attempts = DEFAULT_RETRY_UPLOAD_ATTEMPTS
+        try:
+            self.retry_base_seconds = max(
+                0.1, min(10.0, float(settings.get(
+                    "retry_base_seconds", DOWNLOAD_RETRY_BASE_SECONDS))))
+        except (TypeError, ValueError):
+            self.retry_base_seconds = DOWNLOAD_RETRY_BASE_SECONDS
 
     def load(self) -> List[Device]:
         with self.lock:
             self.load_warning = ""
+            self._loaded_defaults_because_corrupt = False
             if not self.path.exists():
                 devices = self._default_devices()
                 self.settings = self._default_settings()
@@ -204,20 +265,38 @@ class ConfigManager:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
             except json.JSONDecodeError as exc:
-                recovered = _recovery_path(self.path, "corrupt")
-                try:
-                    self.path.replace(recovered)
-                except Exception as move_exc:
-                    debug_log(f"配置 JSON 损坏且隔离失败: {move_exc}")
+                recovered = self._isolate_corrupt()
+                self._loaded_defaults_because_corrupt = recovered is None
                 self.settings = self._default_settings()
                 self._apply_settings(self.settings)
+                where = (f"已隔离为 {recovered.name}，" if recovered
+                         else "隔离失败，原文件仍在，")
                 self.load_warning = (
-                    f"devices.json 已损坏，已隔离为 {recovered.name}，已恢复默认设备。"
+                    f"devices.json 已损坏，{where}已恢复默认设备。"
+                    f"（损坏原因：{exc}）")
+                debug_log(self.load_warning)
+                return self._default_devices()
+            except UnicodeDecodeError as exc:
+                # v5 C4: non-UTF-8 bytes used to fall into the generic
+                # branch below — defaults loaded, file NOT isolated,
+                # and the next save silently destroyed the user's
+                # device list. Treat it exactly like corrupt JSON.
+                recovered = self._isolate_corrupt()
+                self._loaded_defaults_because_corrupt = recovered is None
+                self.settings = self._default_settings()
+                self._apply_settings(self.settings)
+                where = (f"已隔离为 {recovered.name}，" if recovered
+                         else "隔离失败，原文件仍在，")
+                self.load_warning = (
+                    f"devices.json 编码损坏（非 UTF-8），{where}已恢复默认设备。"
                     f"（损坏原因：{exc}）")
                 debug_log(self.load_warning)
                 return self._default_devices()
             except Exception as exc:  # unreadable file, permission, …
                 debug_log(f"读取配置失败: {exc}")
+                # The original file is still in place and unreadable;
+                # never let a later save overwrite it (v5 C4).
+                self._loaded_defaults_because_corrupt = True
                 self.load_warning = f"读取 devices.json 失败（{exc}），已使用默认设备。"
                 self.settings = self._default_settings()
                 self._apply_settings(self.settings)
@@ -288,6 +367,11 @@ class ConfigManager:
                         port=port,
                         enabled=bool(raw.get("enabled", True)),
                         last_remote_dir=raw_last,
+                        # v5 M1/M9: optional fields; old files without
+                        # them load exactly as before.
+                        username=str(raw.get("username") or ""),
+                        password=str(raw.get("password") or ""),
+                        last_seen=str(raw.get("last_seen") or ""),
                     ))
                 except ValueError as exc:
                     # Audit #16: invalid device (bad suffix / port) is
@@ -301,6 +385,15 @@ class ConfigManager:
 
     def save(self, devices: List[Device]) -> None:
         with self.lock:
+            # v5 C4: after a corrupt load whose original file is still
+            # in place, refuse to overwrite it — the user's device
+            # list would be destroyed. The caller (UI) must surface
+            # this and let the user deal with the isolated file first.
+            if self._loaded_defaults_because_corrupt:
+                raise RuntimeError(
+                    "配置文件曾因损坏加载默认值，且原文件仍在原处，"
+                    "已拒绝覆盖以保护原有设备列表。"
+                    "请先检查隔离的 devices.corrupt.*.json 文件。")
             # Audit #11: start from the settings we loaded (deep copy)
             # so keys this code does not know — last_dir, window
             # geometry, future settings — survive a save.
@@ -316,6 +409,11 @@ class ConfigManager:
                 "theme_dark": self.theme_dark,
                 "runtime": self.runtime_settings,
                 "interaction": self.interaction_settings,
+                # v5 M10 / S7
+                "speed_limit_kbps": self.speed_limit_kbps,
+                "retry_download_attempts": self.retry_download_attempts,
+                "retry_upload_attempts": self.retry_upload_attempts,
+                "retry_base_seconds": self.retry_base_seconds,
             })
             self.settings = settings
             data = {
@@ -325,6 +423,8 @@ class ConfigManager:
                     "id": d.id, "host_suffix": d.host_suffix, "name": d.name,
                     "prefix": d.prefix, "port": d.port, "enabled": d.enabled,
                     "last_remote_dir": d.last_remote_dir,
+                    "username": d.username, "password": d.password,
+                    "last_seen": d.last_seen,
                 } for d in devices],
             }
             atomic_write_json(self.path, data)

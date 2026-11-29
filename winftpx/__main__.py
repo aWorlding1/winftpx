@@ -60,7 +60,7 @@ def main() -> int:
 
     data_dir = _data_dir()
     configure_logging(data_dir / "logs")
-    debug_log("程序启动 (winftpx v4)")
+    debug_log("程序启动 (winftpx v5)")
 
     if platform.system() != "Windows":
         # The FTP logic itself is cross-platform (tests run on Linux),
@@ -92,8 +92,20 @@ def main() -> int:
     try:
         return app.exec()
     except Exception as exc:
+        # v5 audit P1-5: the Qt engine must be stopped BEFORE falling
+        # back to Tk, or two engines would run at once (both writing
+        # devices.json / transfer_history.json and connecting to the
+        # same phones).
         debug_log(f"Qt 主循环异常退出，自动降级到 Tk：{exc!r}")
         print(f"Qt 主循环异常（{exc}），自动使用 Tk 兼容模式。")
+        try:
+            window.close()
+        except Exception:
+            pass
+        try:
+            window.engine.shutdown()
+        except Exception:
+            pass
         return _run_tk(data_dir)
 
 

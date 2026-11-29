@@ -56,10 +56,15 @@ def validate_history_record(raw) -> Optional[HistoryRecord]:
     error = raw.get("error", "")
     if not isinstance(error, str):
         error = str(error)
+    # v5 S1: optional verified flag (old records without it read False).
+    verified = raw.get("verified", False)
+    if not isinstance(verified, bool):
+        verified = bool(verified) if verified in (0, 1) else False
     return HistoryRecord(
         timestamp=timestamp, direction=direction,
         device_id=raw["device_id"], device_name=raw["device_name"],
-        file_name=raw["file_name"], size=size, status=status, error=error)
+        file_name=raw["file_name"], size=size, status=status, error=error,
+        verified=verified)
 
 
 class HistoryManager:
@@ -113,14 +118,18 @@ class HistoryManager:
                 return
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # v5 C4: a non-UTF-8 history file used to raise out of
+                # _load_async, leaving load_failed=True forever and the
+                # file neither isolated nor recoverable. Treat it
+                # exactly like corrupt JSON.
                 recovered = _recovery_path(self.path, "corrupt")
                 try:
                     self.path.replace(recovered)
                 except Exception:
                     pass
                 self.records = []
-                self.load_warning = f"历史记录 JSON 损坏，已隔离为: {recovered}"
+                self.load_warning = f"历史记录损坏，已隔离为: {recovered}（{exc}）"
                 debug_log(self.load_warning)
                 return
             if not isinstance(data, dict) or not isinstance(data.get("records"), list):
@@ -242,5 +251,14 @@ class HistoryManager:
             timer.cancel()
         try:
             self.flush(force=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            # v5 audit §3.1: close() used to swallow the flush failure
+            # and the records were lost with the process. Retry once
+            # (a transient disk error may have cleared); if it still
+            # fails, say so loudly — the records stay in memory with
+            # _dirty True so a later manual flush can still save them.
+            debug_log(f"历史记录关闭时保存失败，重试一次: {exc!r}")
+            try:
+                self.flush(force=True)
+            except Exception as exc2:
+                debug_log(f"历史记录关闭时保存仍失败，记录可能丢失: {exc2!r}")

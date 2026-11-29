@@ -49,6 +49,41 @@ class FakeFTP:
         # and sleep this long per STOR chunk (slow-upload tests).
         self.stor_fail_rest = False
         self.stor_chunk_delay = 0.0
+        # v5: auth + new fault-injection modes.
+        self.require_auth = False
+        self.auth_user = "user"
+        self.auth_pass = "pass"
+        # STOR silently ignores REST (truncates and writes from 0).
+        self.ignore_rest_stor = False
+        # SIZE always fails (server does not support it).
+        self.size_unsupported = False
+        # NLST fails (combined with mlsd_fail + list_fail = all three
+        # listing routes down).
+        self.nlst_fail = False
+        # Raise ConnectionResetError on STOR: immediately (stor_raise)
+        # or after writing all data (stor_raise_after_write — the
+        # response was lost, the file may actually have landed).
+        self.stor_raise = False
+        self.stor_raise_after_write = False
+        # Raise ConnectionResetError on the next N STOR / RETR calls,
+        # then behave normally (transient-failure retry tests).
+        self.stor_fail_times = 0
+        self.retr_fail_times = 0
+        # First RETR sends only the first half of the file, then
+        # returns success (size-mismatch retry test).
+        self.retr_short_first = False
+        self._retr_calls = 0
+        # Sleep this long in delete() (shutdown-waits-for-bg test).
+        self.delete_delay = 0.0
+        # Hooks: called with the resolved rel path before SIZE
+        # (size_hook) and before rename (on_before_rename) — tests use
+        # them to simulate another client acting mid-transfer.
+        self.size_hook = None
+        self.on_before_rename = None
+        # Remote mtimes (epoch seconds), set by STOR / moved by
+        # rename; files assigned directly have no entry, so MDTM
+        # fails for them (like a server without MDTM for that file).
+        self.mtimes = {}
 
     # -- path helpers -----------------------------------------------------
     def _resolve(self, name: str) -> str:
@@ -79,10 +114,26 @@ class FakeFTP:
     def connect(self, *a, **k):
         return "220 ok"
 
-    def login(self, *a, **k):
+    def login(self, user="anonymous", password="anonymous@example.com"):
+        # v5 M1: optional auth. Anonymous always passes unless the
+        # server requires auth; wrong credentials are refused.
+        if self.require_auth and (user != self.auth_user
+                                  or password != self.auth_pass):
+            raise ftplib.error_perm("530 Login incorrect.")
         return "230 ok"
 
     def sendcmd(self, cmd):
+        # v5 C5: MDTM answers from the recorded mtimes (UTC); anything
+        # else keeps the old fixed reply.
+        if str(cmd).upper().startswith("MDTM "):
+            rel = _clean(str(cmd).split(None, 1)[1])
+            if rel in self.mtimes:
+                import datetime
+                stamp = datetime.datetime.fromtimestamp(
+                    self.mtimes[rel], datetime.timezone.utc).strftime(
+                        "%Y%m%d%H%M%S")
+                return f"213 {stamp}"
+            raise Exception("550 MDTM not available")
         return "215 UNIX Type: L8"
 
     def voidcmd(self, cmd):
@@ -129,12 +180,18 @@ class FakeFTP:
             callback(f"{perms} 1 u g {size} Jan 29 09:00 {name}")
 
     def nlst(self, path=None):
+        if self.nlst_fail:
+            raise Exception("500 NLST failed")
         rel = _clean(path) if path else self.cwd_rel
         prefix = f"{rel}/" if rel else ""
         return [prefix + name for name in sorted(self._children(rel))]
 
     def size(self, name):
         rel = self._resolve(name)
+        if self.size_hook is not None:
+            self.size_hook(rel)
+        if self.size_unsupported:
+            raise Exception("550 SIZE not supported")
         if rel in self.files:
             return len(self.files[rel])
         raise Exception("550 not found")
@@ -143,6 +200,15 @@ class FakeFTP:
     def storbinary(self, cmd, fp, blocksize=8192, callback=None, rest=None):
         if self.stor_fail_when_pasv and self.passive:
             raise ConnectionResetError("data connection failed (passive)")
+        if self.stor_fail_times > 0:
+            self.stor_fail_times -= 1
+            raise ConnectionResetError("transient STOR failure")
+        if self.stor_raise:
+            raise ConnectionResetError("connection lost during STOR")
+        if rest and self.ignore_rest_stor:
+            # v5 C2: the server accepts REST but silently ignores it —
+            # the STOR truncates and writes from 0.
+            rest = None
         if rest and self.stor_fail_rest:
             raise ftplib.error_perm("550 REST not supported")
         name = cmd.split(None, 1)[1]
@@ -169,6 +235,9 @@ class FakeFTP:
             if self.stor_chunk_delay:
                 time.sleep(self.stor_chunk_delay)
         self.files[rel] = base + b"".join(chunks)
+        self.mtimes[rel] = time.time()
+        if self.stor_raise_after_write:
+            raise ConnectionResetError("connection lost after STOR")
         return "226 ok"
 
     def retrbinary(self, cmd, callback, blocksize=8192, rest=None):
@@ -178,24 +247,39 @@ class FakeFTP:
             raise Exception("550 not found")
         if rest and self.fail_retr_rest:
             raise ftplib.error_perm("550 REST not supported")
+        if self.retr_fail_times > 0:
+            self.retr_fail_times -= 1
+            raise ConnectionResetError("transient RETR failure")
         data = self.files[rel]
         start = 0 if self.ignore_rest else (rest or 0)
+        self._retr_calls += 1
+        if self.retr_short_first and self._retr_calls == 1:
+            # Send only the first half, then report success: the
+            # download's size check must catch this (v5 §2.9).
+            data = data[:len(data) // 2]
         for i in range(start, len(data), blocksize):
             callback(data[i:i + blocksize])
         return "226 ok"
 
     def rename(self, src, dst):
+        if self.on_before_rename is not None:
+            self.on_before_rename(src, dst)
         s, d = self._resolve(src), self._resolve(dst)
         if s not in self.files:
             raise Exception("550 source not found")
         self.files[d] = self.files.pop(s)
+        if s in self.mtimes:
+            self.mtimes[d] = self.mtimes.pop(s)
         return "250 ok"
 
     def delete(self, name):
+        if self.delete_delay:
+            time.sleep(self.delete_delay)
         rel = self._resolve(name)
         if rel not in self.files:
             raise Exception("550 not found")
         del self.files[rel]
+        self.mtimes.pop(rel, None)
         return "250 ok"
 
     def rmd(self, name):
