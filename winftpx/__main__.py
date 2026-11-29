@@ -60,7 +60,7 @@ def main() -> int:
 
     data_dir = _data_dir()
     configure_logging(data_dir / "logs")
-    debug_log("程序启动 (winftpx v6)")
+    debug_log("程序启动 (winftpx v7)")
 
     if platform.system() != "Windows":
         # The FTP logic itself is cross-platform (tests run on Linux),

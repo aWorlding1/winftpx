@@ -120,6 +120,18 @@ def is_transient_transfer_error(exc: BaseException) -> bool:
             errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN,
             errno.ECONNABORTED, errno.ETIMEDOUT):
         return True
+    # v7 integration (A-11 residual): a transfer that loses the race
+    # with a background thumbnail/search worker fails at the
+    # connection entry check with "连接正忙于传输". That holder is
+    # always short-lived (thumbnails/searches, never another engine
+    # task — same-device transfers are serial), so the attempt is
+    # worth one retry after the backoff instead of failing the task
+    # outright. The engine also waits for a free connection before
+    # each attempt (see _wait_for_connection_free), so this only
+    # fires for the millisecond window between the wait and the
+    # transfer call.
+    if isinstance(exc, RuntimeError) and "连接正忙于传输" in str(exc):
+        return True
     return False
 
 
@@ -257,13 +269,19 @@ def classify_error(exc: Union[BaseException, str]) -> Tuple[str, str]:
             # (start of line / after whitespace / after a colon).
             or re.search(r"(?:^|[\s:\(\[])5(?:30|31)(?![0-9])", text)):
         return ("认证失败", "请检查设备里填的 FTP 账号密码是否正确。")
-    if ("552" in low or "no space" in low or "disk full" in low
+    if ("no space" in low or "disk full" in low
             or "空间不足" in text or "存储空间不足" in text
-            or "quota exceeded" in low or err_no == errno.ENOSPC):
+            or "quota exceeded" in low or err_no == errno.ENOSPC
+            # v7 E: "552" as a bare substring also matched filenames
+            # like file552.txt — only match it as an FTP reply code,
+            # same pattern as "530" above.
+            or re.search(r"(?:^|[\s:\(\[])552(?![0-9])", text)):
         return ("空间不足", "手机存储可能满了，请清理手机空间后重试。")
     if ("permission denied" in low or "permission" in low
             or "access denied" in low or "550 permission" in low
-            or "553" in low or "不允许" in text or "没有权限" in text
+            # v7 E: same reply-code treatment for "553".
+            or re.search(r"(?:^|[\s:\(\[])553(?![0-9])", text)
+            or "不允许" in text or "没有权限" in text
             or err_no in (errno.EACCES, errno.EPERM)):
         return ("权限", "请检查手机 FTP 的读写权限，或换一个有权限的目录。")
     if ("timed out" in low or "timeout" in low or "超时" in text
@@ -359,6 +377,39 @@ def display_error(short: str, full: str, limit: int = 80) -> str:
     if len(text) > limit:
         return text[: limit - 1] + "…（双击查看完整错误）"
     return text
+
+
+def check_free_space(path, needed_bytes) -> Tuple[bool, int, int]:
+    """v7 M10: local disk-space check for a download target.
+
+    Returns ``(ok, free_bytes, missing_bytes)`` — ``ok`` is True when
+    the disk holding ``path`` has at least ``needed_bytes`` free;
+    otherwise ``missing_bytes`` is how much more is needed (0 when
+    ok). ``path`` need not exist yet: the nearest existing ancestor
+    is measured instead. Uses shutil.disk_usage; a path that cannot
+    be measured at all reports 0 free (i.e. "not ok" — the caller
+    must not start a transfer it cannot account for).
+    """
+    import shutil
+
+    try:
+        needed = max(0, int(needed_bytes))
+    except (TypeError, ValueError):
+        needed = 0
+    target = Path(str(path or "."))
+    probe = target
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        free = int(shutil.disk_usage(str(probe)).free)
+    except OSError:
+        return (False, 0, needed)
+    if free >= needed:
+        return (True, free, 0)
+    return (False, free, needed - free)
 
 
 def normalise_path_key(path: str) -> str:

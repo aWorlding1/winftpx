@@ -38,11 +38,16 @@ class TransferSkipped(Exception):
     """
 
     def __init__(self, message: str, final_name: str = "",
-                 unchanged: bool = False, unverified: bool = False):
+                 unchanged: bool = False, unverified: bool = False,
+                 skip_reason: str = ""):
         super().__init__(message)
         self.final_name = final_name
         self.unchanged = unchanged
         self.unverified = unverified
+        # v7 M6: explicit skip reason (e.g. "已是最新" for the
+        # "newer" policy) — the engine copies it to task.skip_reason
+        # instead of deriving one from unchanged / unverified.
+        self.skip_reason = skip_reason
 
 
 @dataclass
@@ -74,6 +79,9 @@ class Device:
     group: str = ""
     pinned: bool = False
     note: str = ""
+    # v7 S2: per-device speed limit in KB/s (0 = follow the global
+    # limit). Old devices.json files without it load as 0.
+    speed_limit_kbps: int = 0
 
     def __repr__(self) -> str:
         # Passwords must never appear in logs via a dataclass repr.
@@ -82,7 +90,8 @@ class Device:
                 f"enabled={self.enabled!r}, last_remote_dir={self.last_remote_dir!r}, "
                 f"username={self.username!r}, password={'***' if self.password else ''!r}, "
                 f"last_seen={self.last_seen!r}, group={self.group!r}, "
-                f"pinned={self.pinned!r}, note={self.note!r})")
+                f"pinned={self.pinned!r}, note={self.note!r}, "
+                f"speed_limit_kbps={self.speed_limit_kbps!r})")
 
     def __post_init__(self):
         # Audit #16: validate / normalise instead of silently building
@@ -155,6 +164,11 @@ class Device:
         self.group = str(self.group or "")
         self.pinned = bool(self.pinned)
         self.note = str(self.note or "")
+        # v7 S2: per-device speed limit, KB/s, 0 = follow global.
+        try:
+            self.speed_limit_kbps = max(0, int(self.speed_limit_kbps))
+        except (TypeError, ValueError):
+            self.speed_limit_kbps = 0
 
     @property
     def host(self) -> str:
@@ -235,6 +249,14 @@ class TransferTask:
     # download attempt; a retry/resume compares the live remote
     # mtime against it and restarts from zero when the file changed.
     remote_mtime: float = 0.0
+    # v7 M2: download destination directory chosen for this task
+    # ("" = the default LOCAL_ROOT). Persisted in queue.json so a
+    # restart resumes the download into the same directory.
+    download_dir: str = ""
+    # v7 M1: set by the engine while the task runs; the watchdog
+    # sets it when the transfer stalls, and the interruptible data
+    # socket raises on it. Not persisted.
+    stall_event: Optional[threading.Event] = None
     # v5 M7: True when this task only creates a remote directory
     # (empty folder upload) — no bytes are sent.
     is_dir: bool = False

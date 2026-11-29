@@ -45,6 +45,7 @@ from __future__ import annotations
 import ftplib
 import os
 import re
+import select
 import socket
 import threading
 import time
@@ -146,6 +147,144 @@ def _throttled_blocksize(limiter: Optional[TokenBucket]) -> int:
     return max(8192, min(BUFFER_SIZE, int(limiter.rate)))
 
 
+class _InterruptibleSocket:
+    """v7 M1: wraps a real data socket so a stalled recv/send can be
+    interrupted without waiting out the socket timeout (up to 60 s).
+
+    recv/send wait in select() slices of <=100 ms, checking two
+    events on every slice: the task's cancel event (user cancel /
+    pause -> TransferCancelled) and the engine watchdog's stall
+    event (no progress for stall_timeout_seconds -> a
+    ConnectionResetError, so the engine retries the attempt as a
+    disconnection instead of cancelling the task). The socket's own
+    timeout is preserved as an overall deadline. Every other
+    attribute (fileno, makefile, shutdown, ...) delegates to the
+    wrapped socket, and the object works as a context manager the
+    way ftplib's ``with self.transfercmd(...) as conn`` expects.
+    ``on_progress`` (optional) is called with the byte count of
+    every partial send / receive, so the watchdog can see progress
+    inside one large block instead of only at block boundaries.
+    """
+
+    _SLICE_SECONDS = 0.1
+
+    def __init__(self, sock, cancel_event=None, stall_event=None,
+                 on_progress=None):
+        self._sock = sock
+        self._cancel_event = cancel_event
+        self._stall_event = stall_event
+        self._on_progress = on_progress
+
+    def _check_events(self) -> None:
+        if (self._cancel_event is not None
+                and self._cancel_event.is_set()):
+            raise TransferCancelled("用户取消")
+        if (self._stall_event is not None
+                and self._stall_event.is_set()):
+            raise ConnectionResetError("数据传输停滞，连接已中断")
+
+    def _bump(self, nbytes: int) -> None:
+        if nbytes and self._on_progress is not None:
+            try:
+                self._on_progress(nbytes)
+            except Exception:
+                pass
+
+    def _wait(self, want_read: bool) -> None:
+        """Wait until the socket is readable / writable, or an event
+        fires, or the socket's own timeout expires."""
+        timeout = self._sock.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._check_events()
+            wait = self._SLICE_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                wait = min(wait, remaining)
+            if want_read:
+                ready, _, _ = select.select([self._sock], [], [], wait)
+            else:
+                ready, _, _ = select.select([], [self._sock], [], wait)
+            if ready:
+                return
+            if deadline is not None and time.monotonic() >= deadline:
+                raise socket.timeout("timed out")
+
+    def recv(self, nbytes: int, flags: int = 0) -> bytes:
+        self._wait(want_read=True)
+        self._check_events()
+        data = self._sock.recv(nbytes, flags)
+        self._bump(len(data))
+        return data
+
+    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
+        self._wait(want_read=True)
+        self._check_events()
+        n = self._sock.recv_into(buffer, nbytes, flags)
+        self._bump(n)
+        return n
+
+    def send(self, data, flags: int = 0) -> int:
+        self._wait(want_read=False)
+        self._check_events()
+        sent = self._sock.send(data, flags)
+        self._bump(sent)
+        return sent
+
+    def sendall(self, data, flags: int = 0) -> None:
+        view = memoryview(data)
+        while view:
+            self._wait(want_read=False)
+            self._check_events()
+            sent = self._sock.send(view, flags)
+            if sent == 0:
+                raise ConnectionResetError("connection closed while sending")
+            self._bump(sent)
+            view = view[sent:]
+
+    def makefile(self, *args, **kwargs):
+        return self._sock.makefile(*args, **kwargs)
+
+    def close(self):
+        return self._sock.close()
+
+    def shutdown(self, *args, **kwargs):
+        return self._sock.shutdown(*args, **kwargs)
+
+    def settimeout(self, *args, **kwargs):
+        return self._sock.settimeout(*args, **kwargs)
+
+    def gettimeout(self):
+        return self._sock.gettimeout()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def wrap_socket_interruptible(sock, cancel_event, stall_event=None,
+                              on_progress=None):
+    """v7 M1: wrap a data socket so a stalled transfer can be
+    interrupted. ``cancel_event`` set -> the next recv/send raises
+    TransferCancelled; ``stall_event`` set (engine watchdog) -> the
+    next recv/send raises ConnectionResetError. ``on_progress`` is
+    called with the byte count of every partial send / receive.
+    Returns the wrapped socket (a plain-socket stand-in)."""
+    return _InterruptibleSocket(sock, cancel_event, stall_event,
+                                on_progress)
+
+
 def _is_not_supported_error(exc: BaseException) -> bool:
     """True when an FTP error means "this command is not supported"
     (500/501/502/504), as opposed to "understood, but failed"."""
@@ -191,6 +330,15 @@ class FTPConnection:
         # v5 M10: optional shared TokenBucket (set by the engine via
         # set_speed_limit, or passed per call). None = unlimited.
         self.rate_limiter: Optional[TokenBucket] = None
+        # v7 M1: bytes moved through the interruptible data socket of
+        # the current transfer (bumped per partial send / receive).
+        # The engine watchdog reads it so a slow-but-moving transfer
+        # is never mistaken for a stalled one.
+        self._watchdog_bytes = 0
+        # v7 M6: set when a "newer" policy had to degrade to "rename"
+        # because the remote timestamp could not be read; the engine
+        # logs it and the UI may show it as a hint.
+        self.last_policy_degraded = ""
         # v6 M3: server capability cache — True / False once probed,
         # None while unknown. probe_capabilities() fills it after
         # connect(); _remote_size / _remote_mtime / list_files consult
@@ -226,13 +374,24 @@ class FTPConnection:
         # "215 …" line — treating that as a feature list would mark
         # every command unsupported. When FEAT is absent or junk,
         # fall through to the individual probes below.
+        # v7 R2: FEAT is only trusted for POSITIVE answers. Plenty of
+        # phone / embedded servers list one or two features (e.g.
+        # only UTF8) while SIZE / MDTM actually work — RFC 3659 only
+        # requires listing extensions, never "unlisted = unsupported".
+        # A feature that IS listed is marked True; anything unlisted
+        # stays None and is probed individually below. The old code
+        # marked every unlisted feature False and returned early,
+        # which silently disabled verification, skip-compare and the
+        # M2 resume guard on such servers.
         if feats and any(f.startswith("211") for f in feats):
-            self.capabilities["size"] = "SIZE" in feats
-            self.capabilities["mdtm"] = "MDTM" in feats
-            self.capabilities["mlsd"] = "MLSD" in feats
-            self.capabilities["rest"] = ("REST STREAM" in feats
-                                         or "REST" in feats)
-            return dict(self.capabilities)
+            if "SIZE" in feats:
+                self.capabilities["size"] = True
+            if "MDTM" in feats:
+                self.capabilities["mdtm"] = True
+            if "MLSD" in feats:
+                self.capabilities["mlsd"] = True
+            if "REST STREAM" in feats or "REST" in feats:
+                self.capabilities["rest"] = True
         if self.capabilities.get("size") is None:
             self.capabilities["size"] = self._probe_command_known(
                 lambda: self.ftp.size("__winftpx_probe__"))
@@ -277,6 +436,12 @@ class FTPConnection:
 
     def _touch(self):
         self.last_activity_at = time.monotonic()
+
+    def _bump_watchdog_bytes(self, nbytes: int) -> None:
+        """v7 M1: count bytes moved through the interruptible data
+        socket of the current transfer (called from the transfer
+        thread only; the engine watchdog only reads it)."""
+        self._watchdog_bytes += nbytes
 
     def _is_transfer_owner(self) -> bool:
         return (self.transfer_active.is_set()
@@ -521,21 +686,43 @@ class FTPConnection:
             debug_log(f"已移动远程: {old_rel} -> {new_rel}")
 
     def search_remote(self, query: str,
-                      root: str = REMOTE_ROOT) -> Tuple[List[RemoteFile], bool]:
+                      root: str = REMOTE_ROOT,
+                      match_path: bool = False) -> Tuple[List[RemoteFile], bool]:
         """v6 M6: search the whole remote tree by file name.
 
         Walks with list_recursive() and matches the query as a
         case-insensitive substring of the file NAME (not the path).
-        Returns (matches, truncated) — truncated is True when
-        list_recursive() stopped early, so the UI can warn that the
-        results may be incomplete.
+        v7 S7: with ``match_path=True`` the query is matched against
+        the full relative path (``display_path``), so directory names
+        count too. Returns (matches, truncated) — truncated is True
+        when list_recursive() stopped early, so the UI can warn that
+        the results may be incomplete.
         """
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输，无法搜索")
         needle = str(query or "").strip().lower()
         if not needle:
             return ([], False)
         files = self.list_recursive(root)
-        matches = [f for f in files if needle in f.name.lower()]
+        if match_path:
+            matches = [f for f in files
+                       if needle in f.display_path.lower()]
+        else:
+            matches = [f for f in files if needle in f.name.lower()]
         return matches, self.list_truncated
+
+    def folder_size(self, rel: str) -> Tuple[int, bool]:
+        """v7 M4: total size of a remote folder (recursive), plus a
+        truncated flag. ``rel`` is relative to REMOTE_ROOT ("" = the
+        root itself). Sums list_recursive(); when the walk stopped
+        early (file-count / depth limit) ``truncated`` is True and the
+        UI must show "约 X（未计全）" instead of a precise number.
+        Raises when the listing itself fails.
+        """
+        folder_rel = normalise_remote_rel_path(rel, REMOTE_ROOT)
+        target = REMOTE_ROOT + (folder_rel + "/" if folder_rel else "")
+        files = self.list_recursive(target)
+        return sum(f.size for f in files), self.list_truncated
 
     def free_space(self) -> Optional[int]:
         """v6 S1: phone free space in bytes, or None when unknown.
@@ -544,7 +731,13 @@ class FTPConnection:
         "<number> <unit> free/available" fragment. Most phone FTP
         servers answer neither — None is the honest answer then, and
         the UI shows "未知". Never invents a number.
+
+        v7 E: refuses to run while another thread owns a transfer
+        (a STAT sent mid-transfer could interleave with the data
+        connection's replies, same family as R6).
         """
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输，无法查询剩余空间")
         if self.ftp is None:
             return None
         for cmd in ("SITE DF", "STAT"):
@@ -763,7 +956,11 @@ class FTPConnection:
         if not rel:
             return False
         if self.transfer_active.is_set() and not self._is_transfer_owner():
-            return False
+            # v7 E: "busy" is not "absent" — the old silent False
+            # could make unique_remote_name hand out a name that is
+            # actually taken. Callers that must not disturb a live
+            # transfer catch this RuntimeError.
+            raise RuntimeError("连接正忙于传输，无法确认文件是否存在")
         with self.lock:
             self.ensure_connected()
             assert self.ftp is not None
@@ -824,14 +1021,26 @@ class FTPConnection:
     def remote_size(self, name: str) -> Optional[int]:
         # v6 integration fix: trash_backup calls the public name;
         # _remote_size is the cached implementation.
-        return self._remote_size(name)
+        # v7 R3: the probe is always issued against the ABSOLUTE path
+        # (REMOTE_ROOT + rel) — a relative path would resolve against
+        # whatever cwd the UI last left the connection in, so a
+        # size probed from inside a subdirectory came back wrong
+        # (or 0) in the common browse-then-delete flow.
+        rel = normalise_remote_rel_path(name, REMOTE_ROOT)
+        if not rel:
+            return None
+        return self._remote_size(REMOTE_ROOT + rel)
 
     def _remote_size(self, name: str) -> Optional[int]:
         # v6 M3: when the capability cache already knows SIZE is
         # unsupported, do not issue the command again.
         if self.capabilities.get("size") is False:
             return None
-        assert self.ftp is not None
+        # v7 D-P2-1: the old bare assert crashed callers (trash size
+        # probe) when no connection was established yet; "no
+        # connection" simply means "unknown size" here.
+        if self.ftp is None:
+            return None
         try:
             size = self.ftp.size(name)
             return int(size) if size is not None else None
@@ -844,7 +1053,10 @@ class FTPConnection:
         # v6 M3: known-unsupported MDTM is never re-issued.
         if self.capabilities.get("mdtm") is False:
             return None
-        assert self.ftp is not None
+        # v7 D-P2-1: same as _remote_size — no connection means
+        # "unknown", not a crash.
+        if self.ftp is None:
+            return None
         try:
             reply = self.ftp.sendcmd(f"MDTM {name}")
             match = re.search(r"(\d{14})", str(reply or ""))
@@ -860,7 +1072,8 @@ class FTPConnection:
         they send). Empty when MDTM is unavailable."""
         if self.capabilities.get("mdtm") is False:
             return []
-        assert self.ftp is not None
+        if self.ftp is None:
+            return []
         try:
             reply = self.ftp.sendcmd(f"MDTM {name}")
             match = re.search(r"(\d{14})", str(reply or ""))
@@ -873,8 +1086,14 @@ class FTPConnection:
     def remote_mtime(self, name: str) -> Optional[float]:
         """Public wrapper for _remote_mtime (engine use: M2 resume
         guard, M1 stale-temp cleanup). ``name`` is relative to
-        REMOTE_ROOT; the caller must have connected already."""
-        return self._remote_mtime(name)
+        REMOTE_ROOT (or absolute under it); the probe is always
+        issued against the absolute path (v7 R3, same fix as
+        remote_size). The caller must have connected already;
+        without a connection this returns None."""
+        rel = normalise_remote_rel_path(name, REMOTE_ROOT)
+        if not rel:
+            return None
+        return self._remote_mtime(REMOTE_ROOT + rel)
 
     def _compare_remote(self, filename: str, local_size: int,
                         local_mtime: float,
@@ -1098,7 +1317,8 @@ class FTPConnection:
                is_paused=None, task_id: str = "",
                rate_limiter: Optional[TokenBucket] = None,
                force_restart: bool = False,
-               local_mtime: float = 0.0) -> str:
+               local_mtime: float = 0.0,
+               stall_event=None) -> str:
         """Upload once via a temp file + rename. Returns the final remote
         name as a '/'-separated path relative to REMOTE_ROOT (str).
 
@@ -1139,6 +1359,12 @@ class FTPConnection:
         """
         from .utils import format_size
         self.last_upload_verified = True
+        self.last_policy_degraded = ""
+        # v7 M1: reset the watchdog byte counter for this transfer;
+        # the interruptible data socket bumps it on every partial
+        # send, so the engine watchdog can see progress inside one
+        # large block (not only at block boundaries).
+        self._watchdog_bytes = 0
         local_path = Path(local_path)
         rel = normalise_remote_rel_path(remote_name or local_path.name, REMOTE_ROOT)
         if not rel:
@@ -1146,9 +1372,17 @@ class FTPConnection:
         remote_dir_rel, filename = (rel.rsplit("/", 1) if "/" in rel else ("", rel))
         target_dir = REMOTE_ROOT + (remote_dir_rel + "/" if remote_dir_rel else "")
         policy = str(conflict_policy or "rename").strip().lower()
-        if policy not in ("rename", "overwrite", "skip"):
+        if policy not in ("rename", "overwrite", "skip", "newer"):
             policy = "rename"
 
+        # v7 R6 / U-P1-1 (connection-layer serialisation): an upload
+        # must never start on a connection another thread is already
+        # transferring on — the two data streams would interleave on
+        # the one control connection. Thumbnail / search workers treat
+        # this as "quietly skip". The trash / restore paths check
+        # this first and report it in plainer words.
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输")
         self.transfer_active.set()
         self._transfer_owner = threading.get_ident()
         try:
@@ -1178,6 +1412,56 @@ class FTPConnection:
                             final_name=rel, unverified=True)
                     if verdict == "changed":
                         debug_log(f"跳过策略：远程文件内容已变，改按重命名上传: {rel}")
+                        policy = "rename"
+                if policy == "newer":
+                    # v7 M6: only upload when the local file is newer
+                    # than the remote one; otherwise skip as "已是最新".
+                    # A missing remote file uploads normally (in
+                    # place); an unreadable timestamp degrades to
+                    # "rename" and records the hint instead of
+                    # guessing. Comparison: "identical" by either
+                    # clock reading (v6 P2-1) skips; otherwise the
+                    # local file must beat the first (UTC, RFC 3659)
+                    # reading by more than 2 s to count as newer.
+                    try:
+                        local_mtime_live = local_path.stat().st_mtime
+                    except OSError:
+                        local_mtime_live = 0.0
+                    candidates = self._remote_mtime_candidates(filename)
+                    if not candidates:
+                        try:
+                            remote_present = (filename in
+                                              self._remote_names(target_dir))
+                        except Exception:
+                            remote_present = False
+                        if not remote_present:
+                            policy = "overwrite"
+                        else:
+                            self.last_policy_degraded = (
+                                "newer→rename（远端时间不可读）")
+                            debug_log(f"newer 策略：远端时间不可读，改按重命名上传: {rel}")
+                            policy = "rename"
+                    elif local_mtime_live and any(
+                            abs(c - local_mtime_live)
+                            <= _MTIME_TOLERANCE_PRECISE_SECONDS
+                            for c in candidates):
+                        raise TransferSkipped(
+                            f"远端文件已是最新，已跳过：{rel}",
+                            final_name=rel, unchanged=True,
+                            skip_reason="已是最新")
+                    elif (local_mtime_live
+                            and local_mtime_live > candidates[0]
+                            + _MTIME_TOLERANCE_PRECISE_SECONDS):
+                        policy = "overwrite"  # local is newer: update in place
+                    elif local_mtime_live:
+                        raise TransferSkipped(
+                            f"远端文件已是最新，已跳过：{rel}",
+                            final_name=rel, unchanged=True,
+                            skip_reason="已是最新")
+                    else:
+                        self.last_policy_degraded = (
+                            "newer→rename（本地时间不可读）")
+                        debug_log(f"newer 策略：本地时间不可读，改按重命名上传: {rel}")
                         policy = "rename"
                 if policy == "overwrite":
                     final_name = filename
@@ -1266,10 +1550,29 @@ class FTPConnection:
                             limiter.wait(len(data), cancel_event)
                         sent += len(data)
                         progress_callback(sent, size)
-                    ftp_snapshot.storbinary(f"STOR {temp_name}", fp,
-                                            blocksize=_throttled_blocksize(limiter),
-                                            callback=callback,
-                                            rest=sent or None)
+                    # v7 M1: the data socket ftplib opens inside
+                    # storbinary is wrapped so a stalled send can be
+                    # interrupted (cancel -> TransferCancelled, watchdog
+                    # stall -> ConnectionResetError). Fake servers have
+                    # no transfercmd — they are left alone.
+                    orig_transfercmd = getattr(ftp_snapshot, "transfercmd",
+                                               None)
+                    if orig_transfercmd is not None:
+                        def _wrapped_transfercmd(cmd, rest=None,
+                                                 _orig=orig_transfercmd):
+                            sock = _orig(cmd, rest)
+                            return wrap_socket_interruptible(
+                                sock, cancel_event, stall_event,
+                                self._bump_watchdog_bytes)
+                        ftp_snapshot.transfercmd = _wrapped_transfercmd
+                    try:
+                        ftp_snapshot.storbinary(f"STOR {temp_name}", fp,
+                                                blocksize=_throttled_blocksize(limiter),
+                                                callback=callback,
+                                                rest=sent or None)
+                    finally:
+                        if orig_transfercmd is not None:
+                            ftp_snapshot.transfercmd = orig_transfercmd
 
             def _paused_now() -> bool:
                 try:
@@ -1310,6 +1613,11 @@ class FTPConnection:
                     except Exception as exc:
                         if cancel_event is not None and cancel_event.is_set():
                             raise TransferCancelled("用户取消") from exc
+                        if stall_event is not None and stall_event.is_set():
+                            # v7 M1 watchdog: do not burn the from-zero
+                            # retry inside this call — the engine
+                            # retries the whole attempt as a disconnect.
+                            raise
                         if resume_offset > 0:
                             # REST rejected (or another mid-resume
                             # failure): drop the temp and send the
@@ -1326,6 +1634,17 @@ class FTPConnection:
                 if cancel_event is not None and cancel_event.is_set():
                     _cleanup_temp_after_cancel()
                     raise TransferCancelled("用户取消") from exc
+                if stall_event is not None and stall_event.is_set():
+                    # v7 M1 watchdog: a stall is a disconnection, not
+                    # an uncertain outcome — re-raise the original
+                    # error so the engine retries it. (Without this
+                    # the code below would turn the stall into
+                    # TransferOutcomeUncertain, which the engine must
+                    # never retry.) The partial temp is deliberately
+                    # KEPT: the retry resumes from it, and the resume
+                    # logic re-validates the temp size first — a
+                    # short temp restarts from zero on its own.
+                    raise exc
                 debug_log(f"上传或提交收到异常响应: {exc!r}")
                 if self._confirm_upload_after_error(temp_name, final_name, size,
                                                     exc, target_dir,
@@ -1466,14 +1785,21 @@ class FTPConnection:
                         self._delete_temp_unconditional(temp_name, target_dir)
                 raise
         finally:
-            self.transfer_active.clear()
-            self._transfer_owner = None
+            # v7 R6: only the owning thread clears the flag — a
+            # concurrent transfer that (wrongly) ran on this
+            # connection must not clear the flag out from under the
+            # live transfer (the v6 bug: trash_backup's download
+            # cleared it while the worker's upload was still running).
+            if self._is_transfer_owner():
+                self.transfer_active.clear()
+                self._transfer_owner = None
 
     def download(self, remote_name: str, local_path: Path, progress_callback,
                  remote_size: int = 0, cancel_event=None,
                  resume_from: int = 0, is_paused=None,
                  rate_limiter: Optional[TokenBucket] = None,
-                 expected_remote_mtime: Optional[float] = None) -> Path:
+                 expected_remote_mtime: Optional[float] = None,
+                 stall_event=None, overwrite_existing: bool = False) -> Path:
         """Download with resume from the temp file.
 
         ``resume_from`` is the offset the caller (engine) believes
@@ -1511,6 +1837,7 @@ class FTPConnection:
             raise ValueError("远程文件名无效")
         local_path = Path(local_path)
         self.last_download_verified = True
+        self._watchdog_bytes = 0
         try:
             local_path.parent.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -1545,6 +1872,11 @@ class FTPConnection:
                 return
             temp_path.unlink(missing_ok=True)
 
+        # v7 R6 / U-P1-1 (connection-layer serialisation): same guard
+        # as upload() — a download must never start on a connection
+        # another thread is already transferring on.
+        if self.transfer_active.is_set() and not self._is_transfer_owner():
+            raise RuntimeError("连接正忙于传输")
         self.transfer_active.set()
         self._transfer_owner = threading.get_ident()
         try:
@@ -1633,10 +1965,29 @@ class FTPConnection:
                                 fp.write(data)
                                 received += len(data)
                                 progress_callback(received, remote_size)
-                            ftp_snapshot.retrbinary(
-                                f"RETR {rel}", callback,
-                                blocksize=_throttled_blocksize(limiter),
-                                rest=resume_from or None)
+                            # v7 M1: wrap the data socket ftplib opens
+                            # inside retrbinary (see do_stor for the
+                            # same pattern). Fake servers have no
+                            # transfercmd — left alone.
+                            orig_transfercmd = getattr(
+                                ftp_snapshot, "transfercmd", None)
+                            if orig_transfercmd is not None:
+                                def _wrapped_transfercmd(
+                                        cmd, rest=None,
+                                        _orig=orig_transfercmd):
+                                    sock = _orig(cmd, rest)
+                                    return wrap_socket_interruptible(
+                                        sock, cancel_event, stall_event,
+                                        self._bump_watchdog_bytes)
+                                ftp_snapshot.transfercmd = _wrapped_transfercmd
+                            try:
+                                ftp_snapshot.retrbinary(
+                                    f"RETR {rel}", callback,
+                                    blocksize=_throttled_blocksize(limiter),
+                                    rest=resume_from or None)
+                            finally:
+                                if orig_transfercmd is not None:
+                                    ftp_snapshot.transfercmd = orig_transfercmd
                             fp.flush()
                             os.fsync(fp.fileno())
                     self._with_pasv_retry(do_retr, lambda: received > resume_from,
@@ -1701,16 +2052,25 @@ class FTPConnection:
                 raise IOError("下载重试后仍未完成")
             # Resolve the final name under a lock at replace() time (#5):
             # two parallel downloads of the same name cannot both
-            # claim the same final path.
+            # claim the same final path. v7 M6: when the caller passed
+            # overwrite_existing (the "newer" policy with a real
+            # timestamp comparison that said the remote is newer),
+            # the download UPDATES the local file in place instead of
+            # landing as "a (1).txt" — the rename is only the degraded
+            # path for unreadable timestamps.
             with _LOCAL_RESOLVE_LOCK:
-                final_path = unique_local_path(local_path)
+                final_path = (local_path if overwrite_existing
+                              else unique_local_path(local_path))
                 temp_path.replace(final_path)
             self._touch()
             debug_log(f"下载完成: {final_path}")
             return final_path
         finally:
-            self.transfer_active.clear()
-            self._transfer_owner = None
+            # v7 R6: only the owning thread clears the flag (see
+            # upload()).
+            if self._is_transfer_owner():
+                self.transfer_active.clear()
+                self._transfer_owner = None
 
     def close(self):
         if self.transfer_active.is_set() and not self._is_transfer_owner():
@@ -1835,8 +2195,11 @@ class FTPConnectionManager:
                 else:
                     self.connections[device.id].device = device
 
-    def get(self, device_id: str) -> FTPConnection:
-        return self.connections[device_id]
+    def get(self, device_id: str) -> Optional[FTPConnection]:
+        # v7 R1: an unknown (deleted) device returns None instead of
+        # raising KeyError — every caller (cleanup, trash, restore,
+        # remove_task, workers) already codes for the None case.
+        return self.connections.get(device_id)
 
     def close_all(self):
         for conn in list(self.connections.values()):

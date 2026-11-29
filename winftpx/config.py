@@ -66,8 +66,16 @@ DEFAULT_SPEED_LIMIT_KBPS = 0  # v5 M10: 0 = unlimited
 # v6 M1: server temp files older than this many days are treated as
 # stale and cleaned up (task deleted / pruned / paused too long).
 DEFAULT_TEMP_MAX_AGE_DAYS = 7
+# v7 M1: a transfer with no progress for this many seconds is treated
+# as stalled (watchdog interrupts the attempt, engine retries it).
+DEFAULT_STALL_TIMEOUT_SECONDS = 30
+# v7 M5: trash backups older than this many days are pruned
+# automatically (0 = never expire by age); the trash is also capped
+# at this total size (oldest first).
+DEFAULT_TRASH_MAX_AGE_DAYS = 30
+DEFAULT_TRASH_MAX_TOTAL_BYTES = 2 * 1024 ** 3
 
-CONFLICT_POLICIES = ("rename", "overwrite", "skip")
+CONFLICT_POLICIES = ("rename", "overwrite", "skip", "newer")
 DEFAULT_CONFLICT_POLICY = "rename"
 
 DEFAULT_PREFIX_PRESETS = ["192.168.101.", "192.168.253.", "192.168."]
@@ -133,6 +141,13 @@ class ConfigManager:
         self.retry_base_seconds = DOWNLOAD_RETRY_BASE_SECONDS
         # v6 M1: stale server-temp age limit (days).
         self.temp_max_age_days = DEFAULT_TEMP_MAX_AGE_DAYS
+        # v7 M1 / M5 / M2: stall watchdog timeout (seconds), trash
+        # expiry (days, 0 = never) and trash size cap (bytes), and
+        # the last download directory the user picked.
+        self.stall_timeout_seconds = DEFAULT_STALL_TIMEOUT_SECONDS
+        self.trash_max_age_days = DEFAULT_TRASH_MAX_AGE_DAYS
+        self.trash_max_total_bytes = DEFAULT_TRASH_MAX_TOTAL_BYTES
+        self.last_download_dir = ""
 
     # -- validation -----------------------------------------------------
     @staticmethod
@@ -262,6 +277,31 @@ class ConfigManager:
                     "temp_max_age_days", DEFAULT_TEMP_MAX_AGE_DAYS))))
         except (TypeError, ValueError):
             self.temp_max_age_days = DEFAULT_TEMP_MAX_AGE_DAYS
+        # v7 M1: stall watchdog timeout, 1–600 seconds.
+        try:
+            self.stall_timeout_seconds = max(
+                1, min(600, int(settings.get(
+                    "stall_timeout_seconds", DEFAULT_STALL_TIMEOUT_SECONDS))))
+        except (TypeError, ValueError):
+            self.stall_timeout_seconds = DEFAULT_STALL_TIMEOUT_SECONDS
+        # v7 M5: trash expiry, 0–365 days (0 = never expires by age);
+        # trash total cap in bytes, 0 = no cap.
+        try:
+            self.trash_max_age_days = max(
+                0, min(365, int(settings.get(
+                    "trash_max_age_days", DEFAULT_TRASH_MAX_AGE_DAYS))))
+        except (TypeError, ValueError):
+            self.trash_max_age_days = DEFAULT_TRASH_MAX_AGE_DAYS
+        try:
+            self.trash_max_total_bytes = max(
+                0, int(settings.get(
+                    "trash_max_total_bytes", DEFAULT_TRASH_MAX_TOTAL_BYTES)))
+        except (TypeError, ValueError):
+            self.trash_max_total_bytes = DEFAULT_TRASH_MAX_TOTAL_BYTES
+        # v7 M2: last download directory the user picked ("" = default).
+        last_dir = settings.get("last_download_dir", "")
+        self.last_download_dir = (str(last_dir)
+                                  if isinstance(last_dir, str) else "")
 
     def load(self) -> List[Device]:
         with self.lock:
@@ -339,6 +379,7 @@ class ConfigManager:
                 settings = {}
             self._apply_settings(settings)
 
+            devices_key_present = "devices" in data
             raw_devices = data.get("devices")
             if raw_devices is None:
                 raw_devices = []
@@ -398,6 +439,10 @@ class ConfigManager:
                         group=str(raw.get("group") or ""),
                         pinned=bool(raw.get("pinned", False)),
                         note=str(raw.get("note") or ""),
+                        # v7 S2: per-device speed limit (KB/s, 0 =
+                        # follow global); Device.__post_init__ clamps
+                        # garbage to 0.
+                        speed_limit_kbps=raw.get("speed_limit_kbps") or 0,
                     ))
                 except ValueError as exc:
                     # Audit #16: invalid device (bad suffix / port) is
@@ -406,6 +451,18 @@ class ConfigManager:
                     debug_log(f"跳过无效设备记录: {exc!r}")
             if skipped:
                 self.load_warning += f" 已跳过 {skipped} 条无效设备记录。"
+            if not devices and devices_key_present:
+                # v7 R7: the file HAD a devices list (explicitly empty
+                # or every entry invalid) but nothing usable came out
+                # of it — returning the defaults silently would let
+                # the next save overwrite the user's hand-written file
+                # with phantom devices. Same guard as the corrupt-file
+                # branches: refuse to overwrite until the user deals
+                # with the file (load_warning says so).
+                self._loaded_defaults_because_corrupt = True
+                self.load_warning += (
+                    " 设备列表为空或全部无效，已恢复默认设备；"
+                    "为保护原文件，本次启动禁止保存配置。")
             debug_log(f"加载配置成功，设备数量: {len(devices)}")
             return devices or self._default_devices()
 
@@ -442,6 +499,11 @@ class ConfigManager:
                 "retry_base_seconds": self.retry_base_seconds,
                 # v6 M1
                 "temp_max_age_days": self.temp_max_age_days,
+                # v7 M1 / M5 / M2
+                "stall_timeout_seconds": self.stall_timeout_seconds,
+                "trash_max_age_days": self.trash_max_age_days,
+                "trash_max_total_bytes": self.trash_max_total_bytes,
+                "last_download_dir": self.last_download_dir,
             })
             self.settings = settings
             data = {
@@ -454,6 +516,7 @@ class ConfigManager:
                     "username": d.username, "password": d.password,
                     "last_seen": d.last_seen,
                     "group": d.group, "pinned": d.pinned, "note": d.note,
+                    "speed_limit_kbps": d.speed_limit_kbps,
                 } for d in devices],
             }
             atomic_write_json(self.path, data)

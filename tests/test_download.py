@@ -512,6 +512,21 @@ class SlowFake(FakeFTP):
 
 def _run_two_downloads_with_limit(tmp, limit):
     SlowFake.counter.update({"active": 0, "max": 0})
+    # v7 S10 (second instance): this helper used to download into the
+    # REAL ~/windows_ftp — two devices downloading the same "a.bin"
+    # name, so every run added new "a (N).bin" renames to the shared
+    # dir (91 accumulated). It now uses the caller's temp dir.
+    import winftpx.config as config_mod
+    import winftpx.ftp_client as fc
+    old_root = config_mod.LOCAL_ROOT
+    config_mod.LOCAL_ROOT = tmp / "dl"
+    try:
+        return _run_two_downloads_with_limit_inner(tmp, limit)
+    finally:
+        config_mod.LOCAL_ROOT = old_root
+
+
+def _run_two_downloads_with_limit_inner(tmp, limit):
     import winftpx.ftp_client as fc
     devices = []
     manager = fc.FTPConnectionManager([])
@@ -550,6 +565,13 @@ def test_apply_runtime_limiter_bound():
 
 
 def test_download_folder_expansion():
+    # v7 S10: this test used to download into the REAL ~/windows_ftp
+    # — the only cross-run shared state in the suite, and the prime
+    # suspect for the back-to-back 21/22 flake (a leftover photos/
+    # from a crashed / overlapping run changes what
+    # unique_local_path resolves to). It now uses its own temp dir,
+    # like every other test in this file.
+    import winftpx.config as config_mod
     tmp = Path(tempfile.mkdtemp())
     device = _device()
     fake = FakeFTP()
@@ -563,20 +585,21 @@ def test_download_folder_expansion():
     engine, history = _engine(tmp, manager)
     finished = []
     engine.on_task_finished = lambda task: finished.append(task)
-    total = engine.enqueue_downloads([RemoteFile("photos", 0, is_dir=True)], device)
-    assert total == 0  # directories expand asynchronously
-    deadline = time.time() + 10
-    while len(finished) < 2 and time.time() < deadline:
-        time.sleep(0.05)
-    assert len(finished) == 2, finished
-    local_root = Path.home() / "windows_ftp"
+    old_root = config_mod.LOCAL_ROOT
+    config_mod.LOCAL_ROOT = tmp / "dl"
     try:
-        assert (local_root / "photos" / "a.jpg").read_bytes() == b"A"
-        assert (local_root / "photos" / "2026" / "b.jpg").read_bytes() == b"BB"
+        total = engine.enqueue_downloads([RemoteFile("photos", 0, is_dir=True)], device)
+        assert total == 0  # directories expand asynchronously
+        deadline = time.time() + 10
+        while len(finished) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        assert len(finished) == 2, finished
+        assert (tmp / "dl" / "photos" / "a.jpg").read_bytes() == b"A"
+        assert (tmp / "dl" / "photos" / "2026" / "b.jpg").read_bytes() == b"BB"
     finally:
-        shutil.rmtree(local_root / "photos", ignore_errors=True)
-    engine.shutdown()
-    history.close()
+        config_mod.LOCAL_ROOT = old_root
+        engine.shutdown()
+        history.close()
     print("PASS download folder expansion preserves structure")
 
 

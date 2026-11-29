@@ -418,12 +418,10 @@ def test_m8_trash_end_to_end():
         assert len(entries) == 1, f"trash should hold 1 entry: {entries}"
         trash_id = entries[0]["trash_id"]
         assert entries[0]["file_count"] == 1
-        # NOTE (core bug, found by this test): entries[0]["total_size"]
-        # is 0, not 14 — trash_backup() calls conn.remote_size(),
-        # but FTPConnection only has _remote_size(), so the size
-        # lookup raises AttributeError and falls back to 0
-        # (transfer.py:897). Backup/restore/delete still work; only
-        # the recorded size is wrong. Left for the core agent to fix.
+        # v6 integration fixed the size (transfer.py called the
+        # missing conn.remote_size()); the recorded size is 14.
+        assert entries[0]["total_size"] == 14, \
+            f"trash total_size should be 14: {entries}"
         # The dialog shows the entry.
         dlg = TrashDialog(None, entries, on_restore=lambda tid: None,
                           on_delete=lambda tid: None,

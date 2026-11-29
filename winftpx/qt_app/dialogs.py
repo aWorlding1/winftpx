@@ -9,12 +9,15 @@ import datetime
 import threading
 import uuid
 from dataclasses import replace as _dc_replace
+from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QSettings, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem,
     QPlainTextEdit, QProgressBar, QPushButton, QSpinBox,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QLineEdit, QMessageBox,
 )
@@ -24,7 +27,13 @@ from ..models import Device
 from ..utils import format_size, rename_with_rule
 CONFLICT_CHOICES = [("rename", "重命名（推荐）"),
                     ("overwrite", "覆盖"),
-                    ("skip", "跳过")]
+                    ("skip", "跳过"),
+                    # v7 B-M6: only overwrite when the local file is
+                    # newer (mtime compare). The core falls back to
+                    # rename — with a notice — when the remote mtime
+                    # cannot be read; the UI shows that fallback in
+                    # the queue row (skip_reason "已是最新" / rename).
+                    ("newer", "仅更新较新（较新的才覆盖）")]
 
 
 def is_valid_ip_prefix(prefix: str) -> bool:
@@ -102,6 +111,16 @@ class DeviceDialog(QDialog):
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(device.port if device else DEFAULT_PORT)
         layout.addRow("端口：", self.port_spin)
+        # v7 integration (S2, Qt side; Tk already had it): per-device
+        # speed limit, 0 = follow the global limit. Read with
+        # getattr like the other v6/v7 fields so the dialog also
+        # works before the core Device gains the field.
+        self.speed_spin = QSpinBox()
+        self.speed_spin.setRange(0, 102400)
+        self.speed_spin.setValue(max(0, int(
+            getattr(device, "speed_limit_kbps", 0) or 0)) if device else 0)
+        self.speed_spin.setSuffix(" KB/s")
+        layout.addRow("本设备限速 (0 = 跟随全局)：", self.speed_spin)
         # v6 S3: group / pin / note. Read with getattr so the dialog
         # also works before the core Device gains the fields; the
         # values are persisted once the core config.py writes them.
@@ -197,6 +216,7 @@ class DeviceDialog(QDialog):
                 setattr(d, "group", self.group_edit.text().strip())
                 setattr(d, "note", self.note_edit.text().strip())
                 setattr(d, "pinned", bool(self.pinned_check.isChecked()))
+                setattr(d, "speed_limit_kbps", int(self.speed_spin.value()))
                 return d
             d = Device(
                 id="device_" + uuid.uuid4().hex[:10],
@@ -210,6 +230,7 @@ class DeviceDialog(QDialog):
             setattr(d, "group", self.group_edit.text().strip())
             setattr(d, "note", self.note_edit.text().strip())
             setattr(d, "pinned", bool(self.pinned_check.isChecked()))
+            setattr(d, "speed_limit_kbps", int(self.speed_spin.value()))
             return d
         except ValueError as exc:
             raise ValueError(str(exc)) from None
@@ -230,16 +251,21 @@ class LanScanDialog(QDialog):
     closes itself once the worker reports back (the worker holds a
     bound method on this dialog, so it must not be destroyed
     mid-scan — closeEvent defers the close until the scan ends).
+
+    v7 C-S5/C-S6: the remembered prefixes are a checklist — every
+    checked one is scanned in the same run, one after another —
+    and the port list is editable (default 2121, 21) and remembered.
     """
-    found = Signal(object)
+    found = Signal(object, str)
     progressed = Signal(int, int)
     scan_finished = Signal(int, bool)
 
     def __init__(self, parent, default_prefix: str, scan_fn,
-                 on_found, on_finished, recent_prefixes=None):
+                 on_found, on_finished, recent_prefixes=None,
+                 default_ports=None):
         super().__init__(parent)
         self.setWindowTitle("扫描局域网 FTP")
-        self.resize(440, 380)
+        self.resize(440, 460)
         self._scan_fn = scan_fn
         self._on_found = on_found
         self._on_finished = on_finished
@@ -251,6 +277,19 @@ class LanScanDialog(QDialog):
         self._cancelled = False
         self._done = False
         self._error = ""
+        # v7 C-S5: the prefixes this run will scan (primary first).
+        self._scan_prefixes = [default_prefix]
+        self._current_prefix = default_prefix
+        # v7 C-S6: remembered port list ("2121, 21").
+        self._settings = QSettings("WinFTPx", "WinFTPx")
+        if default_ports:
+            ports_text = ", ".join(str(p) for p in default_ports)
+        else:
+            try:
+                ports_text = str(
+                    self._settings.value("scanPorts", "2121, 21") or "2121, 21")
+            except Exception:
+                ports_text = "2121, 21"
 
         layout = QVBoxLayout(self)
         form = QHBoxLayout()
@@ -259,21 +298,31 @@ class LanScanDialog(QDialog):
         self.prefix_edit.setPlaceholderText("例如 192.168.101.")
         form.addWidget(self.prefix_edit, 1)
         layout.addLayout(form)
-        # v6 S2: recently used scan prefixes — switching Wi-Fi no
-        # longer means retyping the prefix.
-        recent = [p for p in (recent_prefixes or []) if p]
+        # v7 C-S6: custom port list, remembered between runs.
+        ports_row = QHBoxLayout()
+        ports_row.addWidget(QLabel("端口："))
+        self.ports_edit = QLineEdit(ports_text)
+        self.ports_edit.setPlaceholderText("例如 2121, 21")
+        ports_row.addWidget(self.ports_edit, 1)
+        layout.addLayout(ports_row)
+        # v7 C-S5: remembered prefixes as a checklist — every checked
+        # one is scanned in the same run, after the primary prefix.
+        # (v6's "最近用过" combo is replaced by this: one control
+        # instead of two that fought over the same prefix.)
+        recent = []
+        for p in (recent_prefixes or []):
+            if p and p not in recent:
+                recent.append(p)
+        self.prefix_list = QListWidget()
         if recent:
-            recent_row = QHBoxLayout()
-            recent_row.addWidget(QLabel("最近用过："))
-            self.recent_combo = QComboBox()
-            self.recent_combo.addItems(recent)
-            self.recent_combo.setCurrentIndex(-1)
-            self.recent_combo.currentTextChanged.connect(
-                lambda text: self.prefix_edit.setText(text) if text else None)
-            recent_row.addWidget(self.recent_combo, 1)
-            layout.addLayout(recent_row)
-        else:
-            self.recent_combo = None
+            layout.addWidget(QLabel("记住的网段（勾选后一趟全扫）："))
+            for p in recent:
+                item = QListWidgetItem(p)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(
+                    Qt.Checked if p == default_prefix else Qt.Unchecked)
+                self.prefix_list.addItem(item)
+            layout.addWidget(self.prefix_list)
         self.progress = QProgressBar()
         self.progress.setRange(0, 255)
         self.progress.setValue(0)
@@ -299,6 +348,34 @@ class LanScanDialog(QDialog):
         self.progressed.connect(self._handle_progress)
         self.scan_finished.connect(self._handle_finished)
 
+    def scanned_prefixes(self) -> List[str]:
+        """The prefixes the last (or current) run scans."""
+        return list(self._scan_prefixes)
+
+    def _checked_prefixes(self) -> List[str]:
+        checked = []
+        for row in range(self.prefix_list.count()):
+            item = self.prefix_list.item(row)
+            if item.checkState() == Qt.Checked and item.text():
+                checked.append(item.text())
+        return checked
+
+    @staticmethod
+    def _parse_ports(text: str) -> Optional[List[int]]:
+        ports = []
+        for part in str(text or "").replace("，", ",").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                port = int(part)
+            except ValueError:
+                return None
+            if not 1 <= port <= 65535 or port in ports:
+                return None
+            ports.append(port)
+        return ports or None
+
     def start(self):
         if self._done:
             # Re-scan after a finished scan: reset all state first.
@@ -315,28 +392,62 @@ class LanScanDialog(QDialog):
                 "网段前缀应为 3 段数字加末尾的点，例如 192.168.101.。\n"
                 "请改好前缀后再点“开始扫描”。")
             return
+        ports = self._parse_ports(self.ports_edit.text())
+        if not ports:
+            QMessageBox.warning(
+                self, "端口不对",
+                "端口应为 1–65535 的数字，用逗号分隔，例如 2121, 21。")
+            return
         self._prefix = prefix
+        # v7 C-S5: primary prefix first, then every checked
+        # remembered prefix (deduped) — one run, one progress bar.
+        prefixes = [prefix]
+        for p in self._checked_prefixes():
+            if p not in prefixes:
+                prefixes.append(p)
+        self._scan_prefixes = prefixes
+        self._scan_ports = ports
+        self._total = 255 * len(prefixes)
+        try:
+            self._settings.setValue(
+                "scanPorts", ", ".join(str(p) for p in ports))
+        except Exception:
+            pass
         self.prefix_edit.setEnabled(False)
+        self.ports_edit.setEnabled(False)
+        self.prefix_list.setEnabled(False)
         self.start_btn.setEnabled(False)
         self._update_status()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        kwargs = dict(prefix=self._prefix, ports=(2121, 21), timeout=0.5,
-                      max_workers=64, on_found=self._emit_found,
-                      on_progress=self._emit_progress,
-                      stop_event=self._stop)
+        total = 255 * len(self._scan_prefixes)
+        found_count = 0
         try:
-            results = self._scan_fn(**kwargs)
-            count = len(results) if results is not None else self._found_count
+            for index, prefix in enumerate(self._scan_prefixes):
+                if self._stop.is_set():
+                    break
+                self._current_prefix = prefix
+                offset = index * 255
+
+                def _progress(done, _total, _off=offset, _all=total):
+                    self._emit_progress(_off + done, _all)
+
+                results = self._scan_fn(
+                    prefix=prefix, ports=tuple(self._scan_ports),
+                    timeout=0.5, max_workers=64,
+                    on_found=lambda s, p=prefix: self._emit_found(s, p),
+                    on_progress=_progress, stop_event=self._stop)
+                if results is not None:
+                    found_count += len(results)
         except Exception as exc:
             self._error = str(exc)
-            count = self._found_count
+            found_count = self._found_count
         # P1-1: the dialog may already be gone if the main window
         # closed mid-scan — never let the final emit raise in the
         # worker thread.
         try:
-            self.scan_finished.emit(count, self._cancelled)
+            self.scan_finished.emit(found_count, self._cancelled)
         except RuntimeError:
             pass
 
@@ -345,13 +456,13 @@ class LanScanDialog(QDialog):
         so the worker finishes before the dialog is destroyed."""
         self._cancel()
 
-    def _emit_found(self, server):
-        self.found.emit(server)
+    def _emit_found(self, server, prefix: str):
+        self.found.emit(server, prefix)
 
     def _emit_progress(self, scanned: int, total: int):
         self.progressed.emit(int(scanned), int(total))
 
-    def _handle_found(self, server):
+    def _handle_found(self, server, prefix: str):
         self._found_count += 1
         host = getattr(server, "host", "")
         port = getattr(server, "port", "")
@@ -359,7 +470,7 @@ class LanScanDialog(QDialog):
         label = f"{host}:{port}" + (f" — {banner}" if banner else "")
         self.found_list.addItem(label)
         self._update_status()
-        self._on_found(server, self._prefix)
+        self._on_found(server, prefix)
 
     def _handle_progress(self, scanned: int, total: int):
         self._scanned = max(0, scanned)
@@ -374,10 +485,11 @@ class LanScanDialog(QDialog):
                 f"已扫 {self._total}/{self._total} · 已发现 {self._found_count} 台")
         elif self._scanned:
             self.status_label.setText(
+                f"正在扫描 {self._current_prefix} · "
                 f"已扫 {self._scanned}/{self._total} · 已发现 {self._found_count} 台")
         else:
             self.status_label.setText(
-                f"正在扫描 {self._prefix} · 已发现 {self._found_count} 台")
+                f"正在扫描 {self._current_prefix} · 已发现 {self._found_count} 台")
 
     def _handle_finished(self, count: int, cancelled: bool):
         self._done = True
@@ -388,6 +500,8 @@ class LanScanDialog(QDialog):
         # Allow changing the prefix and scanning again without
         # reopening the dialog (Tk parity, v5 U3).
         self.prefix_edit.setEnabled(True)
+        self.ports_edit.setEnabled(True)
+        self.prefix_list.setEnabled(True)
         self.start_btn.setEnabled(True)
         self.start_btn.setText("再次扫描")
         if self._error:
@@ -491,7 +605,11 @@ class RuntimeSettingsDialog(QDialog):
                  retry_download_attempts: int = 3,
                  retry_upload_attempts: int = 2,
                  retry_backoff_seconds: float = 0.5,
-                 follow_system_theme: bool = False):
+                 follow_system_theme: bool = False,
+                 temp_max_age_days: int = 7,
+                 trash_max_age_days: int = 30,
+                 trash_max_total_mb: int = 2048,
+                 stall_timeout_seconds: int = 30):
         super().__init__(parent)
         self.setWindowTitle("运行性能设置")
         layout = QFormLayout(self)
@@ -547,6 +665,31 @@ class RuntimeSettingsDialog(QDialog):
         self.follow_theme_check = QCheckBox("跟随系统主题")
         self.follow_theme_check.setChecked(bool(follow_system_theme))
         layout.addRow(self.follow_theme_check)
+        # v7 D-P2-7: temp expiry (core v6 M1, 1–365) plus the trash
+        # caps and the stall watchdog timeout (core v7 M1/M5).
+        # The ranges match the core's own clamps.
+        self.temp_spin = QSpinBox()
+        self.temp_spin.setRange(1, 365)
+        self.temp_spin.setValue(max(1, min(365, int(temp_max_age_days or 7))))
+        self.temp_spin.setSuffix(" 天")
+        layout.addRow("临时文件保留天数 (1–365)：", self.temp_spin)
+        self.trash_age_spin = QSpinBox()
+        self.trash_age_spin.setRange(0, 365)
+        self.trash_age_spin.setValue(max(0, min(365, int(trash_max_age_days or 0))))
+        self.trash_age_spin.setSuffix(" 天")
+        layout.addRow("回收站备份保留天数 (0 = 不过期)：", self.trash_age_spin)
+        self.trash_total_spin = QSpinBox()
+        self.trash_total_spin.setRange(0, 102400)
+        self.trash_total_spin.setValue(
+            max(0, min(102400, int(trash_max_total_mb or 0))))
+        self.trash_total_spin.setSuffix(" MB")
+        layout.addRow("回收站总容量上限 (0 = 不限)：", self.trash_total_spin)
+        self.stall_spin = QSpinBox()
+        self.stall_spin.setRange(5, 300)
+        self.stall_spin.setValue(
+            max(5, min(300, int(stall_timeout_seconds or 30))))
+        self.stall_spin.setSuffix(" 秒")
+        layout.addRow("传输停滞超时 (5–300 秒)：", self.stall_spin)
         buttons = QDialogButtonBox(
             QDialogButtonBox.Save | QDialogButtonBox.Cancel, self)
         buttons.accepted.connect(self.accept)
@@ -566,7 +709,20 @@ class RuntimeSettingsDialog(QDialog):
 
     def conflict_policy(self) -> str:
         value = self.conflict_combo.currentData()
-        return value if value in ("rename", "overwrite", "skip") else "rename"
+        return value if value in ("rename", "overwrite", "skip", "newer") \
+            else "rename"
+
+    def temp_max_age_days(self) -> int:
+        return int(self.temp_spin.value())
+
+    def trash_max_age_days(self) -> int:
+        return int(self.trash_age_spin.value())
+
+    def trash_max_total_bytes(self) -> int:
+        return int(self.trash_total_spin.value()) * 1024 * 1024
+
+    def stall_timeout_seconds(self) -> int:
+        return int(self.stall_spin.value())
 
     def speed_limit_kbps(self) -> int:
         return int(self.speed_spin.value())
@@ -596,6 +752,27 @@ class HistoryDialog(QDialog):
         self._on_open_folder = on_open_folder
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(title))
+        # v7 B-M8: search by file name + result filter + device
+        # filter. The table shows the filtered view; export and the
+        # context menu still use the full record list / shown rows.
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("搜索"))
+        self.search_entry = QLineEdit()
+        self.search_entry.setPlaceholderText("按文件名过滤…")
+        self.search_entry.textChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.search_entry, 1)
+        filter_row.addWidget(QLabel("结果"))
+        self.status_combo = QComboBox()
+        for label, value in [("全部", None), ("成功", "完成"),
+                             ("失败", "失败"), ("跳过", "已跳过")]:
+            self.status_combo.addItem(label, value)
+        self.status_combo.currentIndexChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.status_combo)
+        filter_row.addWidget(QLabel("设备"))
+        self.device_combo = QComboBox()
+        self.device_combo.currentIndexChanged.connect(self._apply_filter)
+        filter_row.addWidget(self.device_combo)
+        layout.addLayout(filter_row)
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
             ["时间", "方向", "设备", "文件名", "大小", "状态", "错误信息"])
@@ -605,19 +782,9 @@ class HistoryDialog(QDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
-        for rec in self._records:
-            dt = datetime.datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M:%S")
-            row = self.table.rowCount()
-            self.table.insertRow(row)
-            vals = [dt, "上传" if rec.direction == "upload" else "下载",
-                    rec.device_name, rec.file_name, format_size(rec.size),
-                    rec.status, rec.error]
-            for col, val in enumerate(vals):
-                item = QTableWidgetItem(str(val))
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                if col == 6:
-                    item.setToolTip(rec.error)  # full text, never clipped
-                self.table.setItem(row, col, item)
+        self._shown_records = []
+        self._refresh_device_combo()
+        self._apply_filter()
         layout.addWidget(self.table)
         row = QHBoxLayout()
         clear_btn = QPushButton("清空历史")
@@ -636,7 +803,11 @@ class HistoryDialog(QDialog):
         item = self.table.itemAt(pos)
         if item is None:
             return
-        rec = self._records[item.row()]
+        # The table shows the FILTERED view: map the row through
+        # _shown_records, not the full list.
+        if not 0 <= item.row() < len(self._shown_records):
+            return
+        rec = self._shown_records[item.row()]
         # Only downloads have a known local folder (LOCAL_ROOT);
         # an upload's local path was never recorded in history.
         if rec.direction != "download":
@@ -652,7 +823,58 @@ class HistoryDialog(QDialog):
                 == QMessageBox.Yes:
             self._on_clear()
             self._records = []  # v2 forgot this: export after clear re-exported deleted records
-            self.table.setRowCount(0)
+            self._refresh_device_combo()
+            self._apply_filter()
+
+    def _refresh_device_combo(self):
+        """Device filter options from the distinct device names in
+        the records (plus 全部设备)."""
+        self.device_combo.blockSignals(True)
+        try:
+            current = self.device_combo.currentData()
+            self.device_combo.clear()
+            self.device_combo.addItem("全部设备", None)
+            for name in sorted({r.device_name for r in self._records if r.device_name}):
+                self.device_combo.addItem(name, name)
+            index = self.device_combo.findData(current)
+            self.device_combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self.device_combo.blockSignals(False)
+
+    def _apply_filter(self):
+        """Rebuild the table from the search text + status + device
+        filters. The full record list is untouched (export still
+        exports everything)."""
+        query = self.search_entry.text().strip().lower()
+        status = self.status_combo.currentData()
+        device = self.device_combo.currentData()
+        shown = []
+        for rec in self._records:
+            if query and query not in (rec.file_name or "").lower():
+                continue
+            if status is not None and rec.status != status:
+                continue
+            if device is not None and rec.device_name != device:
+                continue
+            shown.append(rec)
+        self._populate(shown)
+
+    def _populate(self, records):
+        self._shown_records = list(records)
+        self.table.setRowCount(0)
+        for rec in self._shown_records:
+            dt = datetime.datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M:%S")
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            vals = [dt, "上传" if rec.direction == "upload" else "下载",
+                    rec.device_name, rec.file_name, format_size(rec.size),
+                    rec.status, rec.error]
+            for col, val in enumerate(vals):
+                item = QTableWidgetItem(str(val))
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                if col == 6:
+                    item.setToolTip(rec.error)  # full text, never clipped
+                self.table.setItem(row, col, item)
 
     def _export(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -788,6 +1010,7 @@ class MoveRemoteDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("移动到文件夹")
         self.resize(420, 220)
+        self._current_rel_dir = (current_rel_dir or "").strip("/")
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(
             f"将 {len(names)} 个项目移动到："))
@@ -807,6 +1030,15 @@ class MoveRemoteDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def accept(self):
+        # v7 D-P2-4: moving into the folder the files are already in
+        # is a no-op — catch it here, before the dialog confirms,
+        # instead of submitting a batch that does nothing.
+        if self.target_dir() == self._current_rel_dir:
+            QMessageBox.warning(self, "无需移动", "目标文件夹就是当前文件夹，无需移动。")
+            return
+        super().accept()
 
     def target_dir(self) -> str:
         text = self.target_combo.currentText().strip().strip("/")
@@ -889,12 +1121,18 @@ class TrashDialog(QDialog):
 
     def _restore_selected(self):
         trash_id = self._selected_id()
-        if trash_id:
-            self._on_restore(trash_id)
+        if not trash_id:
+            # v7 D-P2-10: silent no-op buttons are a dead end — say so.
+            QMessageBox.information(self, "没有选择", "请先选择一条备份")
+            return
+        self._on_restore(trash_id)
 
     def _delete_selected(self):
         trash_id = self._selected_id()
-        if trash_id and QMessageBox.question(
+        if not trash_id:
+            QMessageBox.information(self, "没有选择", "请先选择一条备份")
+            return
+        if QMessageBox.question(
                 self, "删除备份",
                 "确定删除这份备份吗？删除后无法再还原。") == QMessageBox.Yes:
             self._on_delete(trash_id)
@@ -975,3 +1213,113 @@ class RemoteSearchDialog(QDialog):
         selected = self._selected()
         if selected:
             self._on_open_folder(selected[0])
+
+
+class ImagePreviewDialog(QDialog):
+    """v7 C-S1: remote large-image preview (Qt only).
+
+    Shows the full-size image downloaded through the thumbnail
+    chain (the caller downloads it into the preview cache first
+    and passes the local path). "下载原图" hands the entry back to
+    the main window's normal download path.
+    """
+
+    def __init__(self, parent, title: str, image_path,
+                 on_download=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(900, 700)
+        self._on_download = on_download
+        layout = QVBoxLayout(self)
+        self.label = QLabel("正在加载图片……")
+        self.label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.label, 1)
+        pix = QPixmap(str(image_path))
+        if pix.isNull():
+            self.label.setText("图片无法显示（文件可能已损坏）。")
+        else:
+            scaled = pix.scaled(880, 620, Qt.KeepAspectRatio,
+                                Qt.SmoothTransformation)
+            self.label.setPixmap(scaled)
+        row = QHBoxLayout()
+        if on_download is not None:
+            dl_btn = QPushButton("下载原图")
+            dl_btn.clicked.connect(self._download)
+            row.addWidget(dl_btn)
+        row.addStretch()
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+    def _download(self):
+        if self._on_download is not None:
+            self._on_download()
+        self.accept()
+
+
+class LogViewerDialog(QDialog):
+    """v7 C-S4: in-app log viewer — the tail of logs/winftpx.log,
+    filterable by level, copyable. Reads at most the last 256 KB
+    (500 lines) so a 2 MB rotated log never freezes the dialog."""
+
+    MAX_BYTES = 256 * 1024
+    MAX_LINES = 500
+
+    def __init__(self, parent, log_path):
+        super().__init__(parent)
+        self.setWindowTitle("诊断日志")
+        self.resize(900, 560)
+        self._log_path = Path(log_path)
+        self._lines: List[str] = []
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("级别"))
+        self.level_combo = QComboBox()
+        self.level_combo.addItems(
+            ["全部", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
+        self.level_combo.currentIndexChanged.connect(self._apply_filter)
+        row.addWidget(self.level_combo)
+        refresh_btn = QPushButton("刷新")
+        refresh_btn.clicked.connect(self._load)
+        row.addWidget(refresh_btn)
+        copy_btn = QPushButton("复制")
+        copy_btn.clicked.connect(
+            lambda: _copy(self.text.toPlainText()))
+        row.addWidget(copy_btn)
+        row.addStretch()
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        layout.addWidget(self.text, 1)
+        self._load()
+
+    def _load(self):
+        self._lines = []
+        try:
+            with open(self._log_path, "rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - self.MAX_BYTES))
+                data = f.read().decode("utf-8", "replace")
+            self._lines = data.splitlines()[-self.MAX_LINES:]
+        except OSError:
+            self._lines = []
+        self._apply_filter()
+
+    def _apply_filter(self):
+        level = self.level_combo.currentText()
+        if level == "全部":
+            shown = self._lines
+        else:
+            # Log lines look like "2026-11-29 20:00:00.123 INFO ...".
+            shown = [ln for ln in self._lines if f" {level} " in ln]
+        if shown:
+            self.text.setPlainText("\n".join(shown))
+        elif self._lines:
+            self.text.setPlainText("(没有符合条件的日志)")
+        else:
+            self.text.setPlainText("(日志文件不存在或为空)")

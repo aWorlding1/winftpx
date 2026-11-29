@@ -13,6 +13,7 @@ import ftplib
 import posixpath
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -106,6 +107,32 @@ class FakeFTP:
         # "MLSD", "LIST", "NLST") — capability-probe tests assert a
         # command is only sent once.
         self.command_counts = {}
+        # v7 fault-injection modes.
+        # FEAT answers with this reply instead of 500 (a 211
+        # partial-list reply, e.g. only UTF8, for the R2 probe test).
+        self.feat_reply = None
+        # STAT / SITE DF answer with this reply (free-space probe
+        # test); None keeps the old "215 UNIX Type: L8" answer.
+        self.df_reply = None
+        # RETR / STOR send this many bytes, then stop making progress
+        # until the connection is closed (watchdog abort), then fail
+        # like a dropped connection. One-shot per FakeFTP: the retry
+        # after the watchdog fires completes normally.
+        self.stall_after_bytes = None
+        self._stalled_once = False
+        self._stall_release = threading.Event()
+        # Sleep this long per RETR chunk (slow-download tests; the
+        # STOR twin already exists as stor_chunk_delay).
+        self.retr_chunk_delay = 0.0
+
+    def _stall_forever(self):
+        """v7 M1: stop making progress until the connection is closed
+        (the engine watchdog aborts it via request_abort -> close),
+        then fail like a dropped connection — so the watchdog +
+        auto-retry path can be tested end to end."""
+        while not self._stall_release.wait(0.05):
+            pass
+        raise ConnectionResetError("connection stalled (injected)")
 
     def _count(self, verb: str) -> None:
         self.command_counts[verb] = self.command_counts.get(verb, 0) + 1
@@ -154,14 +181,26 @@ class FakeFTP:
     def sendcmd(self, cmd):
         self._count(str(cmd).split(None, 1)[0].upper())
         if str(cmd).upper().startswith("FEAT"):
-            # Most phone FTP servers do not implement FEAT.
+            # v7: a configured FEAT reply (211 partial list) lets the
+            # capability-probe test cover the 211 path; by default
+            # most phone FTP servers do not implement FEAT.
+            if self.feat_reply is not None:
+                return self.feat_reply
             raise Exception("500 FEAT not understood")
+        # v7: STAT / SITE DF success mode (free-space probe test).
+        upper = str(cmd).upper()
+        if ((upper.startswith("SITE DF") or upper == "STAT")
+                and self.df_reply is not None):
+            return self.df_reply
         # v5 C5: MDTM answers from the recorded mtimes (UTC); anything
         # else keeps the old fixed reply.
         if str(cmd).upper().startswith("MDTM "):
             if self.mdtm_unsupported:
                 raise Exception("502 MDTM not implemented")
-            rel = _clean(str(cmd).split(None, 1)[1])
+            # v7 R3: MDTM resolves relative to the CURRENT cwd, like
+            # a real server (the old _clean ignored cwd, so the
+            # subdir-mtime tests could never fail).
+            rel = self._resolve(str(cmd).split(None, 1)[1])
             if rel in self.mtimes:
                 import datetime
                 stamp = datetime.datetime.fromtimestamp(
@@ -282,6 +321,7 @@ class FakeFTP:
         existing = self.files.get(rel, b"") if rest else b""
         base = existing[:rest] if rest else b""
         chunks = []
+        sent = 0
         while True:
             data = fp.read(blocksize)
             if not data:
@@ -289,7 +329,14 @@ class FakeFTP:
             chunks.append(data)
             if callback:
                 callback(data)
+            sent += len(data)
             self.files[rel] = base + b"".join(chunks)
+            if (self.stall_after_bytes is not None
+                    and not self._stalled_once
+                    and sent >= self.stall_after_bytes):
+                # v7 M1: stop here; the watchdog must interrupt us.
+                self._stalled_once = True
+                self._stall_forever()
             if self.stor_chunk_delay:
                 time.sleep(self.stor_chunk_delay)
         self.files[rel] = base + b"".join(chunks)
@@ -331,6 +378,14 @@ class FakeFTP:
                     self.files[rel] = self.retr_swap_on_fail[rel]
                     self.mtimes[rel] = time.time()
                 raise ConnectionResetError("connection lost mid-RETR")
+            if (self.stall_after_bytes is not None
+                    and not self._stalled_once
+                    and sent >= self.stall_after_bytes):
+                # v7 M1: stop here; the watchdog must interrupt us.
+                self._stalled_once = True
+                self._stall_forever()
+            if self.retr_chunk_delay:
+                time.sleep(self.retr_chunk_delay)
         return "226 ok"
 
     def rename(self, src, dst):
@@ -371,7 +426,9 @@ class FakeFTP:
         return "221 bye"
 
     def close(self):
-        pass
+        # v7 M1: closing the connection releases a stalled transfer
+        # (the engine watchdog aborts via request_abort -> close).
+        self._stall_release.set()
 
 
 def patch_connection(conn: FTPConnection, fake: FakeFTP) -> FTPConnection:
