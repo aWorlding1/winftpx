@@ -11,16 +11,81 @@ Qt app itself fails to construct (bad display, broken Qt install,
 """
 from __future__ import annotations
 
+import os
 import platform
+import shutil
 import sys
 from pathlib import Path
 
+from . import __version__
+
+
+def _is_frozen() -> bool:
+    """True when running from a packaged EXE.
+
+    PyInstaller sets ``sys.frozen`` / ``sys._MEIPASS``; Nuitka injects
+    ``__compiled__`` into the main module (and also sets ``sys.frozen``
+    in standalone builds). Checking all three keeps this working no
+    matter which packager produced the binary.
+    """
+    if getattr(sys, "frozen", False):
+        return True
+    if hasattr(sys, "_MEIPASS"):
+        return True
+    return "__compiled__" in globals()
+
+
+def _migrate_legacy_data(data_dir: Path) -> None:
+    """One-time migration: if the frozen data dir has no devices.json
+    yet, copy it (and the transfer history) from next to the EXE, so
+    users upgrading from the portable .py version keep their devices.
+    Never raises — a failed migration must not stop startup.
+    """
+    try:
+        target = data_dir / "devices.json"
+        if target.exists():
+            return
+        exe_dir = Path(sys.executable).resolve().parent
+        for name in ("devices.json", "transfer_history.json"):
+            src = exe_dir / name
+            if src.is_file() and not (data_dir / name).exists():
+                shutil.copy2(src, data_dir / name)
+    except Exception:
+        pass
+
 
 def _data_dir() -> Path:
-    # Config / history / logs live next to the project (same place v1
-    # kept devices.json, so an existing devices.json is migrated).
-    here = Path(__file__).resolve().parent.parent
-    return here
+    """Where devices.json / history / logs live.
+
+    Source runs (``python run.py`` / ``python -m winftpx``): next to
+    the project, exactly like v1–v8 always did.
+
+    Packaged EXE (Nuitka onefile / PyInstaller): the bundle extracts
+    to a temp dir, so writing next to ``__file__`` would lose data on
+    exit — and Program Files is not writable without elevation. Use
+    the per-user app-data dir instead:
+
+    - Windows: ``%APPDATA%\\WinFTPx``
+    - macOS: ``~/Library/Application Support/WinFTPx``
+    - Linux: ``$XDG_DATA_HOME/winftpx`` or ``~/.local/share/winftpx``
+    """
+    if not _is_frozen():
+        here = Path(__file__).resolve().parent.parent
+        return here
+    system = platform.system()
+    if system == "Windows":
+        base = Path(os.environ.get("APPDATA", "")) or (
+            Path.home() / "AppData" / "Roaming")
+        data = base / "WinFTPx"
+    elif system == "Darwin":
+        data = Path.home() / "Library" / "Application Support" / "WinFTPx"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", "")) or (
+            Path.home() / ".local" / "share")
+        data = Path(base) / "winftpx"
+    data.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_data(data)
+    return data
 
 
 def _run_tk(data_dir: Path) -> int:
@@ -60,7 +125,7 @@ def main() -> int:
 
     data_dir = _data_dir()
     configure_logging(data_dir / "logs")
-    debug_log("程序启动 (winftpx v8)")
+    debug_log(f"程序启动 (winftpx v{__version__})")
 
     if platform.system() != "Windows":
         # The FTP logic itself is cross-platform (tests run on Linux),

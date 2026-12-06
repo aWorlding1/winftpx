@@ -20,5 +20,5 @@ any UI toolkit, so both frontends share the same transfer logic and
 the same bug fixes.
 """
 
-__version__ = "2.0.0"
+__version__ = "8.1.0"
 __all__ = ["__version__"]

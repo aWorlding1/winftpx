@@ -1,9 +1,30 @@
-# WinFTPx v8 — Windows ↔ Android FTP 传输工具
+# WinFTPx v8.1 — Windows ↔ Android FTP 传输工具
 
 开源协议：MIT（见 `LICENSE`）。欢迎提 Issue 和 PR，见 `CONTRIBUTING.md`。
 
 从原来的单文件 `winftpx_8_kc4g.py`（3256 行）拆分成的正式项目。
 功能不变：局域网多设备 FTP 上传 / 下载、队列、历史、深浅主题。
+
+## v8.1 新增（打包收尾：EXE + 安装器，不加新功能）
+
+- **打包主路线改成 Nuitka**：`build\winftpx.exe` 是单文件 EXE，双击就能用，
+  不用装 Python、不用 pip。产物接近原生编译，启动比 PyInstaller 快，
+  反编译难度也更高。PyInstaller 退为备选（`winftpx.spec` 还在）。
+- **安装器**：`setup.iss`（Inno Setup），装到 Program Files，开始菜单
+  快捷方式、桌面快捷方式可选、控制面板可卸载。产物
+  `dist\winftpx-setup-8.1.0.exe`。
+- **数据目录改了（打包必需）**：源码版把 `devices.json` 写在程序旁边；
+  打包版（Nuitka onefile / PyInstaller onefile）解压到临时目录，写旁边
+  会丢数据，Program Files 默认也不可写。打包版改用
+  `%APPDATA%\WinFTPx`，第一次启动会自动把 EXE 旁边的旧 `devices.json`
+  和 `transfer_history.json` 迁过去。源码版行为不变。
+- **图标**：`packaging/make_icon.py` 用 Pillow 现画 `assets/winftpx.ico`
+  （仓库里不存二进制图标，见脚本注释），Nuitka 和安装器都用它。
+- **一键打包**：Windows 上双击 `build-exe.bat`；没环境就走 GitHub
+  Actions（见文末“打包 / 发布”）。
+- 版本号 `winftpx/__version__` 从 `2.0.0` 修正为 `8.1.0`（之前一直
+  没跟着发版号走），新增 `tests/test_packaging.py` 钉死冻结后数据目录
+  的行为。
 
 ## v8 新增（这一版：设备与队列管得住 + 审计 P1/P2 全修 + 队列清单跨界面互导）
 
@@ -615,3 +636,50 @@ python -m winftpx
 
 原单文件 `winftpx_8_kc4g.py` 不再需要，保留作对照即可。
 新项目不需要把它放在同一目录。
+
+## 打包 / 发布
+
+给别人用不用再教他装 Python：发 EXE 或安装器就行。
+
+### 用户怎么装
+
+- **安装器（推荐）**：双击 `winftpx-setup-8.1.0.exe`，下一步到底，
+  开始菜单会出现 WinFTPx，桌面快捷方式安装时可选。卸载走控制面板。
+- **单文件 EXE**：`winftpx.exe` 双击就能跑，不写注册表。设备、
+  历史和日志存在 `%APPDATA%\WinFTPx`（资源管理器地址栏粘贴
+  `%APPDATA%\WinFTPx` 就能打开），第一次启动会自动把 EXE 旁边的
+  旧 `devices.json` 迁过去。
+
+### 自己编（Windows）
+
+要求：Python 3.11+（勾选 Add to PATH）、Visual Studio Build Tools
+（工作负载“使用 C++ 的桌面开发”，Nuitka 要用 `cl.exe`）、Inno Setup 6。
+
+```bat
+build-exe.bat
+```
+
+产物：`build\winftpx.exe`、`dist\winftpx-setup-8.1.0.exe`。
+不想装 MSVC / Inno Setup 也可以走 Actions。
+
+### GitHub Actions 编（不用装任何东西）
+
+`.github/workflows/build-exe.yml` 不能随代码一起推（GitHub App 没有
+workflows 权限，带它推会 403），要手动加一次：仓库页面 Add file →
+Create new file → 路径填 `.github/workflows/build-exe.yml` → 粘贴
+Drive 里 `build-exe.yml` 的内容提交。之后在 Actions 页点 Run workflow，
+跑完在 Artifacts 里下载 `winftpx-8.1.0-exe` 和 `winftpx-8.1.0-setup`。
+打 `v8.1.0` 这样的 tag 推送后也会自动跑一次。
+
+### Nuitka 和 PyInstaller 怎么选
+
+主方案 Nuitka：`python -m nuitka --standalone --onefile
+--windows-console-mode=disable --windows-icon-from-ico=assets\winftpx.ico
+--enable-plugin=pyside6 --enable-plugin=tk-inter
+--include-qt-plugins=sensible --output-dir=build
+--output-filename=winftpx.exe --assume-yes-for-downloads run.py`
+（完整参数见 `build-exe.bat` 和 workflow）。
+备选 PyInstaller：`python packaging/make_icon.py` 后
+`pyinstaller winftpx.spec`，产物在 `dist\winftpx.exe`。
+两者界面行为一致（PySide6 优先、缺失自动降级 Tk），只是 Nuitka 的
+产物启动更快、更难反编译。
